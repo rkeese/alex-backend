@@ -1,8 +1,10 @@
 package api
 
 import (
+	"context"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/rkeese/alex-backend/internal/database"
 	"github.com/rkeese/alex-backend/internal/pdf"
@@ -66,53 +69,222 @@ type CreateMemberRequest struct {
 	FeeStartsAt       *string  `json:"fee_starts_at"`
 	FeeEndsAt         *string  `json:"fee_ends_at"`
 	CreditorAccountID *string  `json:"creditor_account_id"`
+
+	// Fee group (backlog #4) and fee payer (backlog #3)
+	FeeGroupID       *string `json:"fee_group_id"`
+	FeePayerMemberID *string `json:"fee_payer_member_id"`
+}
+
+var (
+	allowedGenders         = []string{"unknown", "m", "f", "d"}
+	allowedMemberStatuses  = []string{"active", "passive", "honorary", "inactive"}
+	allowedSalutations     = []string{"mr", "ms", "div", "company"}
+	allowedMaritalStatuses = []string{"single", "married", "divorced", "widowed"}
+	allowedPaymentMethods  = []string{"sepa", "invoice", "transfer", "cash"}
+	allowedFeePeriods      = []string{"monthly", "quarterly", "half_yearly", "yearly"}
+	allowedFeeAssignments  = []string{"1_ideel", "2_vermoegen", "3_zweckbetrieb", "4_wirtschaft", "9_sammelposten"}
+)
+
+func containsString(values []string, v string) bool {
+	for _, x := range values {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// emptyToNil treats empty/whitespace-only optional values as "not provided",
+// so they are stored as NULL instead of violating CHECK constraints.
+func emptyToNil(p **string) {
+	if *p != nil && strings.TrimSpace(**p) == "" {
+		*p = nil
+	}
+}
+
+func isBlank(p *string) bool {
+	return p == nil || strings.TrimSpace(*p) == ""
+}
+
+// validateMemberRequest normalizes optional selection fields and returns all
+// input problems at once. Create requires additional fields (address, dates).
+func validateMemberRequest(req *CreateMemberRequest, isCreate bool) []FieldError {
+	req.Gender = strings.TrimSpace(req.Gender)
+	req.Status = strings.TrimSpace(req.Status)
+	req.MemberNumber = strings.TrimSpace(req.MemberNumber)
+	for _, p := range []**string{
+		&req.Salutation, &req.MaritalStatus, &req.PaymentMethod, &req.FeePeriod,
+		&req.FeeAssignment, &req.MemberUntil, &req.FeeMaturity, &req.FeeStartsAt,
+		&req.MandateGrantedAt, &req.FeeGroupID, &req.FeePayerMemberID, &req.FeeLabel, &req.FeeType,
+	} {
+		emptyToNil(p)
+	}
+
+	var errs []FieldError
+	add := func(field, msg string) { errs = append(errs, FieldError{Field: field, Message: msg}) }
+	checkEnum := func(field string, value *string, allowed []string, constraint string) {
+		if value != nil && !containsString(allowed, *value) {
+			add(field, constraintMessages[constraint].message)
+		}
+	}
+	checkDate := func(field, label string, value *string, required bool) {
+		if isBlank(value) {
+			if required {
+				add(field, label+" ist ein Pflichtfeld.")
+			}
+			return
+		}
+		if _, err := time.Parse("2006-01-02", *value); err != nil {
+			add(field, label+" hat ein ungültiges Format (erwartet JJJJ-MM-TT).")
+		}
+	}
+
+	if strings.TrimSpace(req.FirstName) == "" {
+		add("first_name", "Vorname ist ein Pflichtfeld.")
+	}
+	// On create an empty member number is assigned automatically.
+	if !isCreate && req.MemberNumber == "" {
+		add("member_number", "Mitgliedsnummer ist ein Pflichtfeld.")
+	}
+	if strings.TrimSpace(req.LastName) == "" {
+		add("last_name", "Nachname ist ein Pflichtfeld.")
+	}
+	if req.Status == "" {
+		add("status", "Mitgliedsstatus ist ein Pflichtfeld.")
+	} else {
+		checkEnum("status", &req.Status, allowedMemberStatuses, "members_status_check")
+	}
+	if req.Gender != "" {
+		checkEnum("gender", &req.Gender, allowedGenders, "members_gender_check")
+	}
+	checkEnum("salutation", req.Salutation, allowedSalutations, "members_salutation_check")
+	checkEnum("marital_status", req.MaritalStatus, allowedMaritalStatuses, "members_marital_status_check")
+
+	checkDate("birth_date", "Geburtsdatum", req.BirthDate, isCreate)
+	checkDate("joined_at", "Eintrittsdatum", req.JoinedAt, isCreate)
+	checkDate("member_until", "Austrittsdatum", req.MemberUntil, false)
+	checkDate("mandate_granted_at", "Datum der Mandatserteilung", req.MandateGrantedAt, false)
+	checkDate("fee_maturity", "Fälligkeitsdatum", req.FeeMaturity, false)
+	checkDate("fee_starts_at", "Beitragsbeginn", req.FeeStartsAt, false)
+
+	if isCreate {
+		if isBlank(req.StreetHouseNumber) {
+			add("street_house_number", "Straße und Hausnummer ist ein Pflichtfeld.")
+		}
+		if isBlank(req.PostalCode) {
+			add("postal_code", "Postleitzahl ist ein Pflichtfeld.")
+		}
+		if isBlank(req.City) {
+			add("city", "Ort ist ein Pflichtfeld.")
+		}
+	}
+
+	checkEnum("payment_method", req.PaymentMethod, allowedPaymentMethods, "membership_fees_payment_method_check")
+	checkEnum("fee_period", req.FeePeriod, allowedFeePeriods, "membership_fees_period_check")
+	checkEnum("fee_assignment", req.FeeAssignment, allowedFeeAssignments, "membership_fees_assignment_check")
+	if req.FeeAmount != nil && *req.FeeAmount < 0 {
+		add("fee_amount", constraintMessages["membership_fees_amount_check"].message)
+	}
+
+	return errs
+}
+
+// feeReferences are the validated fee group and fee payer of a member request.
+type feeReferences struct {
+	GroupID pgtype.UUID
+	Group   *database.FeeGroup
+	PayerID pgtype.UUID
+}
+
+// validateFeeReferences checks fee group, fee payer and club bank accounts: all must belong
+// to the club, a member cannot pay for itself, and payer chains are not allowed (the payer
+// has no payer itself, and a member who pays for others cannot get a payer).
+// memberID is nil on create.
+func validateFeeReferences(ctx context.Context, q *database.Queries, clubID uuid.UUID, memberID *uuid.UUID, req *CreateMemberRequest) (feeReferences, []FieldError) {
+	var refs feeReferences
+	var errs []FieldError
+
+	// Club bank accounts must belong to the caller's club (tenant isolation).
+	for _, ref := range []struct {
+		field string
+		value *string
+	}{{"assigned_club_bank_id", req.AssignedClubBankID}, {"creditor_account_id", req.CreditorAccountID}} {
+		if isBlank(ref.value) {
+			continue
+		}
+		id, err := uuid.Parse(*ref.value)
+		if err == nil {
+			_, err = q.GetClubBankAccountByID(ctx, database.GetClubBankAccountByIDParams{ID: uuidToPgtype(id), ClubID: uuidToPgtype(clubID)})
+		}
+		if err != nil {
+			errs = append(errs, FieldError{Field: ref.field, Message: "Das gewählte Vereinskonto wurde nicht gefunden."})
+		}
+	}
+	if req.FeeGroupID != nil {
+		gid, err := uuid.Parse(*req.FeeGroupID)
+		if err != nil {
+			errs = append(errs, FieldError{Field: "fee_group_id", Message: "Ungültige Beitragsgruppe."})
+		} else if group, err := q.GetFeeGroup(ctx, database.GetFeeGroupParams{ID: uuidToPgtype(gid), ClubID: uuidToPgtype(clubID)}); err != nil {
+			errs = append(errs, FieldError{Field: "fee_group_id", Message: "Die gewählte Beitragsgruppe wurde nicht gefunden."})
+		} else {
+			refs.GroupID = group.ID
+			refs.Group = &group
+		}
+	}
+
+	if req.FeePayerMemberID != nil {
+		pid, err := uuid.Parse(*req.FeePayerMemberID)
+		switch {
+		case err != nil:
+			errs = append(errs, FieldError{Field: "fee_payer_member_id", Message: "Ungültiger Beitragszahler."})
+		case memberID != nil && pid == *memberID:
+			errs = append(errs, FieldError{Field: "fee_payer_member_id", Message: constraintMessages["members_fee_payer_not_self_check"].message})
+		default:
+			payer, err := q.GetMemberByID(ctx, database.GetMemberByIDParams{ID: uuidToPgtype(pid), ClubID: uuidToPgtype(clubID)})
+			if err != nil {
+				errs = append(errs, FieldError{Field: "fee_payer_member_id", Message: "Der gewählte Beitragszahler wurde nicht gefunden."})
+			} else if payer.FeePayerMemberID.Valid {
+				errs = append(errs, FieldError{Field: "fee_payer_member_id", Message: fmt.Sprintf(
+					"%s %s zahlt selbst über ein anderes Mitglied und kann daher nicht als Beitragszahler gewählt werden.", payer.FirstName, payer.LastName)})
+			} else {
+				refs.PayerID = payer.ID
+			}
+		}
+		if memberID != nil && refs.PayerID.Valid {
+			count, err := q.CountFeeDependants(ctx, uuidToPgtype(*memberID))
+			if err == nil && count > 0 {
+				errs = append(errs, FieldError{Field: "fee_payer_member_id", Message: fmt.Sprintf(
+					"Dieses Mitglied zahlt bereits die Beiträge von %d anderen Mitglied(ern) und kann daher keinen eigenen Beitragszahler haben.", count)})
+			}
+		}
+	}
+	return refs, errs
 }
 
 func (s *Server) handleCreateMember(w http.ResponseWriter, r *http.Request) {
 	clubID, ok := r.Context().Value(clubIDKey).(uuid.UUID)
 	if !ok {
-		http.Error(w, "Club ID not found in context", http.StatusInternalServerError)
+		writeError(w, http.StatusInternalServerError, ErrCodeInternal, msgInternalError)
 		return
 	}
 
 	var req CreateMemberRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, ErrCodeBadRequest, "Die Anfrage enthält ungültige Daten.")
 		return
 	}
 
-	if req.BirthDate == nil || *req.BirthDate == "" {
-		http.Error(w, "Birth date is required", http.StatusBadRequest)
+	if errs := validateMemberRequest(&req, true); len(errs) > 0 {
+		writeValidationErrors(w, errs)
 		return
 	}
-	birthDate, err := time.Parse("2006-01-02", *req.BirthDate)
-	if err != nil {
-		http.Error(w, "Invalid birth date format", http.StatusBadRequest)
+	feeRefs, errs := validateFeeReferences(r.Context(), s.Queries, clubID, nil, &req)
+	if len(errs) > 0 {
+		writeValidationErrors(w, errs)
 		return
 	}
-
-	if req.JoinedAt == nil || *req.JoinedAt == "" {
-		http.Error(w, "Joined at date is required", http.StatusBadRequest)
-		return
-	}
-	joinedAt, err := time.Parse("2006-01-02", *req.JoinedAt)
-	if err != nil {
-		http.Error(w, "Invalid joined at date format", http.StatusBadRequest)
-		return
-	}
-
-	if req.StreetHouseNumber == nil || *req.StreetHouseNumber == "" {
-		http.Error(w, "Street/House Number is required", http.StatusBadRequest)
-		return
-	}
-	if req.PostalCode == nil || *req.PostalCode == "" {
-		http.Error(w, "Postal code is required", http.StatusBadRequest)
-		return
-	}
-	if req.City == nil || *req.City == "" {
-		http.Error(w, "City is required", http.StatusBadRequest)
-		return
-	}
+	birthDate, _ := time.Parse("2006-01-02", *req.BirthDate)
+	joinedAt, _ := time.Parse("2006-01-02", *req.JoinedAt)
 
 	var memberUntil pgtype.Date
 	if req.MemberUntil != nil {
@@ -124,12 +296,24 @@ func (s *Server) handleCreateMember(w http.ResponseWriter, r *http.Request) {
 
 	tx, err := s.Pool.Begin(r.Context())
 	if err != nil {
-		http.Error(w, "Failed to start transaction: "+err.Error(), http.StatusInternalServerError)
+		writeDBError(w, r, err, "start transaction")
 		return
 	}
 	defer tx.Rollback(r.Context())
 
 	qtx := s.Queries.WithTx(tx)
+
+	if req.MemberNumber == "" {
+		if err := lockMemberNumbers(r.Context(), tx, clubID); err != nil {
+			writeDBError(w, r, err, "lock member numbers")
+			return
+		}
+		req.MemberNumber, err = generateMemberNumber(r.Context(), qtx, clubID)
+		if err != nil {
+			writeDBError(w, r, err, "generate member number")
+			return
+		}
+	}
 
 	var assignedBankID pgtype.UUID
 	if req.AssignedClubBankID != nil && *req.AssignedClubBankID != "" {
@@ -167,11 +351,13 @@ func (s *Server) handleCreateMember(w http.ResponseWriter, r *http.Request) {
 		MaritalStatus:      stringToPgText(req.MaritalStatus),
 		Title:              stringToPgText(req.Title),
 		AssignedClubBankID: assignedBankID,
+		FeeGroupID:         feeRefs.GroupID,
+		FeePayerMemberID:   feeRefs.PayerID,
 	}
 
 	member, err := qtx.CreateMember(r.Context(), arg)
 	if err != nil {
-		http.Error(w, "Failed to create member: "+err.Error(), http.StatusInternalServerError)
+		writeDBError(w, r, err, "create member")
 		return
 	}
 
@@ -239,7 +425,7 @@ func (s *Server) handleCreateMember(w http.ResponseWriter, r *http.Request) {
 			MandateValidUntil:    validUntilDate,
 		})
 		if err != nil {
-			http.Error(w, "Failed to create bank account: "+err.Error(), http.StatusInternalServerError)
+			writeDBError(w, r, err, "create bank account")
 			return
 		}
 	}
@@ -271,10 +457,15 @@ func (s *Server) handleCreateMember(w http.ResponseWriter, r *http.Request) {
 			s := fmt.Sprintf("%.2f", *req.FeeAmount)
 			amountNum.Scan(s)
 		}
+		// With a fee group, amount and assignment come from the group.
+		if feeRefs.Group != nil {
+			amountNum = feeRefs.Group.Amount
+			assignment = feeRefs.Group.Assignment
+		}
 		if !amountNum.Valid {
 			// If we default, what amount? DB requires > 0.
 			// Let's assume if they didn't provide amount, we can't create a fee.
-			http.Error(w, "Membership Fee: Amount is required", http.StatusBadRequest)
+			writeValidationErrors(w, []FieldError{{Field: "fee_amount", Message: "Bitte einen Beitrag angeben oder eine Beitragsgruppe auswählen."}})
 			return
 		}
 
@@ -332,13 +523,13 @@ func (s *Server) handleCreateMember(w http.ResponseWriter, r *http.Request) {
 		})
 		if err != nil {
 			// If duplicate key (member_id, starts_at) -> likely not an issue for fresh member, but good to know
-			http.Error(w, "Failed to create membership fee: "+err.Error(), http.StatusInternalServerError)
+			writeDBError(w, r, err, "create membership fee")
 			return
 		}
 	}
 
 	if err := tx.Commit(r.Context()); err != nil {
-		http.Error(w, "Failed to commit transaction", http.StatusInternalServerError)
+		writeDBError(w, r, err, "commit transaction")
 		return
 	}
 
@@ -348,11 +539,15 @@ func (s *Server) handleCreateMember(w http.ResponseWriter, r *http.Request) {
 		ClubID: uuidToPgtype(clubID),
 	})
 	if err != nil {
-		http.Error(w, "Member created but failed to fetch details: "+err.Error(), http.StatusInternalServerError)
+		writeDBError(w, r, err, "fetch created member details")
 		return
 	}
 
-	response := mapMemberDetailToResponse(details)
+	response, err := s.memberResponse(r.Context(), details)
+	if err != nil {
+		writeDBError(w, r, err, "load fee dependants")
+		return
+	}
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	json.NewEncoder(w).Encode(response)
@@ -366,13 +561,36 @@ func (s *Server) handleListMembers(w http.ResponseWriter, r *http.Request) {
 	}
 
 	members, err := s.Queries.ListMembers(r.Context(), uuidToPgtype(clubID))
+	if terms := searchTerms(r.URL.Query().Get("q")); len(terms) > 0 {
+		members, err = s.Queries.SearchMembers(r.Context(), database.SearchMembersParams{
+			ClubID: uuidToPgtype(clubID),
+			Terms:  terms,
+		})
+	}
 	if err != nil {
-		http.Error(w, "Failed to list members", http.StatusInternalServerError)
+		writeDBError(w, r, err, "list members")
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	json.NewEncoder(w).Encode(members)
+}
+
+func (s *Server) handleGetNextMemberNumber(w http.ResponseWriter, r *http.Request) {
+	clubID, ok := r.Context().Value(clubIDKey).(uuid.UUID)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, ErrCodeInternal, msgInternalError)
+		return
+	}
+
+	next, err := generateMemberNumber(r.Context(), s.Queries, clubID)
+	if err != nil {
+		writeDBError(w, r, err, "generate member number")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	json.NewEncoder(w).Encode(map[string]string{"member_number": next})
 }
 
 func (s *Server) handleGetMember(w http.ResponseWriter, r *http.Request) {
@@ -385,7 +603,7 @@ func (s *Server) handleGetMember(w http.ResponseWriter, r *http.Request) {
 	idStr := r.PathValue("id")
 	memberID, err := uuid.Parse(idStr)
 	if err != nil {
-		http.Error(w, "Invalid member ID", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, ErrCodeBadRequest, "Ungültige Mitglieds-ID.")
 		return
 	}
 
@@ -394,11 +612,19 @@ func (s *Server) handleGetMember(w http.ResponseWriter, r *http.Request) {
 		ClubID: uuidToPgtype(clubID),
 	})
 	if err != nil {
-		http.Error(w, "Member not found "+err.Error(), http.StatusNotFound)
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, http.StatusNotFound, ErrCodeNotFound, "Das Mitglied wurde nicht gefunden.")
+			return
+		}
+		writeDBError(w, r, err, "get member")
 		return
 	}
 
-	response := mapMemberDetailToResponse(member)
+	response, err := s.memberResponse(r.Context(), member)
+	if err != nil {
+		writeDBError(w, r, err, "load fee dependants")
+		return
+	}
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	json.NewEncoder(w).Encode(response)
@@ -414,33 +640,35 @@ func (s *Server) handleUpdateMember(w http.ResponseWriter, r *http.Request) {
 	idStr := r.PathValue("id")
 	memberID, err := uuid.Parse(idStr)
 	if err != nil {
-		http.Error(w, "Invalid member ID", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, ErrCodeBadRequest, "Ungültige Mitglieds-ID.")
 		return
 	}
 
 	var req CreateMemberRequest // Reusing Create request for now
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, "Invalid request body", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, ErrCodeBadRequest, "Die Anfrage enthält ungültige Daten.")
+		return
+	}
+
+	if errs := validateMemberRequest(&req, false); len(errs) > 0 {
+		writeValidationErrors(w, errs)
+		return
+	}
+	feeRefs, errs := validateFeeReferences(r.Context(), s.Queries, clubID, &memberID, &req)
+	if len(errs) > 0 {
+		writeValidationErrors(w, errs)
 		return
 	}
 
 	var birthDate pgtype.Date
-	if req.BirthDate != nil && *req.BirthDate != "" {
-		t, err := time.Parse("2006-01-02", *req.BirthDate)
-		if err != nil {
-			http.Error(w, "Invalid birth date format", http.StatusBadRequest)
-			return
-		}
+	if !isBlank(req.BirthDate) {
+		t, _ := time.Parse("2006-01-02", *req.BirthDate)
 		birthDate = pgtype.Date{Time: t, Valid: true}
 	}
 
 	var joinedAt pgtype.Date
-	if req.JoinedAt != nil && *req.JoinedAt != "" {
-		t, err := time.Parse("2006-01-02", *req.JoinedAt)
-		if err != nil {
-			http.Error(w, "Invalid joined at date format", http.StatusBadRequest)
-			return
-		}
+	if !isBlank(req.JoinedAt) {
+		t, _ := time.Parse("2006-01-02", *req.JoinedAt)
 		joinedAt = pgtype.Date{Time: t, Valid: true}
 	}
 
@@ -454,7 +682,7 @@ func (s *Server) handleUpdateMember(w http.ResponseWriter, r *http.Request) {
 
 	tx, err := s.Pool.Begin(r.Context())
 	if err != nil {
-		http.Error(w, "Failed to start transaction: "+err.Error(), http.StatusInternalServerError)
+		writeDBError(w, r, err, "start transaction")
 		return
 	}
 	defer tx.Rollback(r.Context())
@@ -498,11 +726,17 @@ func (s *Server) handleUpdateMember(w http.ResponseWriter, r *http.Request) {
 		MaritalStatus:      stringToPgText(req.MaritalStatus),
 		Title:              stringToPgText(req.Title),
 		AssignedClubBankID: assignedBankID,
+		FeeGroupID:         feeRefs.GroupID,
+		FeePayerMemberID:   feeRefs.PayerID,
 	}
 
 	member, err := qtx.UpdateMember(r.Context(), arg)
 	if err != nil {
-		http.Error(w, "Failed to update member: "+err.Error(), http.StatusInternalServerError)
+		if errors.Is(err, pgx.ErrNoRows) {
+			writeError(w, http.StatusNotFound, ErrCodeNotFound, "Das Mitglied wurde nicht gefunden.")
+			return
+		}
+		writeDBError(w, r, err, "update member")
 		return
 	}
 
@@ -585,12 +819,10 @@ func (s *Server) handleUpdateMember(w http.ResponseWriter, r *http.Request) {
 				MandateType:          mandateType,
 				MandateIssuedAt:      mandateDate,
 				MandateKind:          mandateKind,
-				NextDirectDebitType:  "first",
-				LastUsedAt:           pgtype.Date{Valid: false},
 				MandateValidUntil:    validUntilDate,
 			})
 			if err != nil {
-				http.Error(w, "Failed to update bank account: "+err.Error(), http.StatusInternalServerError)
+				writeDBError(w, r, err, "update bank account")
 				return
 			}
 		} else {
@@ -609,7 +841,7 @@ func (s *Server) handleUpdateMember(w http.ResponseWriter, r *http.Request) {
 				MandateValidUntil:    validUntilDate,
 			})
 			if err != nil {
-				http.Error(w, "Failed to create bank account: "+err.Error(), http.StatusInternalServerError)
+				writeDBError(w, r, err, "create bank account")
 				return
 			}
 		}
@@ -621,6 +853,14 @@ func (s *Server) handleUpdateMember(w http.ResponseWriter, r *http.Request) {
 		(req.FeeLabel != nil) ||
 		(req.FeeType != nil) ||
 		(req.CreditorAccountID != nil)
+
+	if hasFeeChanges && req.PaymentMethod == nil && (req.FeeAmount == nil || *req.FeeAmount == 0) {
+		// A member without fee record that is sent back unchanged (amount 0, no payment method) gets no fee record.
+		// With a fee group no record is needed either: the amount comes from the group.
+		if _, err := qtx.GetLatestMembershipFee(r.Context(), member.ID); isNoRows(err) {
+			hasFeeChanges = false
+		}
+	}
 
 	if hasFeeChanges {
 		// Fetch latest fee for defaults (history)
@@ -659,8 +899,13 @@ func (s *Server) handleUpdateMember(w http.ResponseWriter, r *http.Request) {
 			s := fmt.Sprintf("%.2f", *req.FeeAmount)
 			amountNum.Scan(s)
 		}
+		// With a fee group, amount and assignment come from the group.
+		if feeRefs.Group != nil {
+			amountNum = feeRefs.Group.Amount
+			assignment = feeRefs.Group.Assignment
+		}
 		if !amountNum.Valid {
-			http.Error(w, "Fee amount is required", http.StatusBadRequest)
+			writeValidationErrors(w, []FieldError{{Field: "fee_amount", Message: "Bitte einen Beitrag angeben oder eine Beitragsgruppe auswählen."}})
 			return
 		}
 
@@ -691,7 +936,7 @@ func (s *Server) handleUpdateMember(w http.ResponseWriter, r *http.Request) {
 			paymentMethod = *req.PaymentMethod
 		}
 		if paymentMethod == "" {
-			http.Error(w, "Payment method is required", http.StatusBadRequest)
+			writeValidationErrors(w, []FieldError{{Field: "payment_method", Message: "Bitte eine Zahlungsart auswählen."}})
 			return
 		}
 
@@ -735,13 +980,13 @@ func (s *Server) handleUpdateMember(w http.ResponseWriter, r *http.Request) {
 			// If duplicate key (member_id, starts_at), it means a fee change already happened today or for this start date.
 			// We might want to swallow this error or return it.
 			// For now, returning it ensures we don't silently fail to save if something is wrong.
-			http.Error(w, "Failed to update membership fee: "+err.Error(), http.StatusInternalServerError)
+			writeDBError(w, r, err, "update membership fee")
 			return
 		}
 	}
 
 	if err := tx.Commit(r.Context()); err != nil {
-		http.Error(w, "Failed to commit transaction", http.StatusInternalServerError)
+		writeDBError(w, r, err, "commit transaction")
 		return
 	}
 
@@ -751,11 +996,15 @@ func (s *Server) handleUpdateMember(w http.ResponseWriter, r *http.Request) {
 		ClubID: uuidToPgtype(clubID),
 	})
 	if err != nil {
-		http.Error(w, "Member updated but failed to fetch details: "+err.Error(), http.StatusInternalServerError)
+		writeDBError(w, r, err, "fetch updated member details")
 		return
 	}
 
-	response := mapMemberDetailToResponse(details)
+	response, err := s.memberResponse(r.Context(), details)
+	if err != nil {
+		writeDBError(w, r, err, "load fee dependants")
+		return
+	}
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	json.NewEncoder(w).Encode(response)
@@ -771,7 +1020,7 @@ func (s *Server) handleDeleteMember(w http.ResponseWriter, r *http.Request) {
 	idStr := r.PathValue("id")
 	memberID, err := uuid.Parse(idStr)
 	if err != nil {
-		http.Error(w, "Invalid member ID", http.StatusBadRequest)
+		writeError(w, http.StatusBadRequest, ErrCodeBadRequest, "Ungültige Mitglieds-ID.")
 		return
 	}
 
@@ -780,7 +1029,7 @@ func (s *Server) handleDeleteMember(w http.ResponseWriter, r *http.Request) {
 		ClubID: uuidToPgtype(clubID),
 	})
 	if err != nil {
-		http.Error(w, "Failed to delete member", http.StatusInternalServerError)
+		writeDBError(w, r, err, "delete member")
 		return
 	}
 
@@ -1155,6 +1404,40 @@ type MemberResponse struct {
 	FeeMaturity        *string `json:"fee_maturity"`
 	CreditorAccountID  string  `json:"creditor_account_id"`
 	AssignedClubBankID string  `json:"assigned_club_bank_id"`
+
+	FeeGroupID       string            `json:"fee_group_id"`
+	FeeGroupName     string            `json:"fee_group_name"`
+	FeeGroupAmount   *float64          `json:"fee_group_amount"`
+	FeePayerMemberID string            `json:"fee_payer_member_id"`
+	FeePayerName     string            `json:"fee_payer_name"`
+	FeeDependants    []FeeDependantRef `json:"fee_dependants"`
+}
+
+// FeeDependantRef is a member whose fees are paid by this member.
+type FeeDependantRef struct {
+	ID           string `json:"id"`
+	MemberNumber string `json:"member_number"`
+	FirstName    string `json:"first_name"`
+	LastName     string `json:"last_name"`
+}
+
+// memberResponse maps member details and adds the members this member pays for.
+func (s *Server) memberResponse(ctx context.Context, d database.GetMemberDetailsRow) (MemberResponse, error) {
+	resp := mapMemberDetailToResponse(d)
+	dependants, err := s.Queries.ListFeeDependants(ctx, database.ListFeeDependantsParams{FeePayerMemberID: d.ID, ClubID: d.ClubID})
+	if err != nil {
+		return resp, err
+	}
+	resp.FeeDependants = make([]FeeDependantRef, 0, len(dependants))
+	for _, dep := range dependants {
+		resp.FeeDependants = append(resp.FeeDependants, FeeDependantRef{
+			ID:           uuidToString(dep.ID),
+			MemberNumber: dep.MemberNumber,
+			FirstName:    dep.FirstName,
+			LastName:     dep.LastName,
+		})
+	}
+	return resp, nil
 }
 
 func mapMemberDetailToResponse(m database.GetMemberDetailsRow) MemberResponse {
@@ -1205,7 +1488,21 @@ func mapMemberDetailToResponse(m database.GetMemberDetailsRow) MemberResponse {
 		FeeStartsAt:        dateToString(m.FeeStartsAt),
 		FeeMaturity:        dateToString(m.FeeMaturity),
 		CreditorAccountID:  uuidToString(m.CreditorAccountID),
+		FeeGroupID:         uuidToString(m.FeeGroupID),
+		FeeGroupName:       m.FeeGroupName,
+		FeeGroupAmount:     numericToFloatPtr(m.FeeGroupAmount),
+		FeePayerMemberID:   uuidToString(m.FeePayerMemberID),
+		FeePayerName:       m.FeePayerName,
 	}
+}
+
+func numericToFloatPtr(n pgtype.Numeric) *float64 {
+	cents, ok := numericToCents(n)
+	if !ok {
+		return nil
+	}
+	f := centsToFloat(cents)
+	return &f
 }
 
 func uuidToString(u pgtype.UUID) string {

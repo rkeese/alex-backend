@@ -11,18 +11,30 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const countFeeDependants = `-- name: CountFeeDependants :one
+SELECT COUNT(*) FROM members
+WHERE fee_payer_member_id = $1
+`
+
+func (q *Queries) CountFeeDependants(ctx context.Context, feePayerMemberID pgtype.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, countFeeDependants, feePayerMemberID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const createMember = `-- name: CreateMember :one
 INSERT INTO members (
   club_id, member_number, first_name, last_name, birth_date, gender,
   street_house_number, postal_code, city, honorary, status,
   salutation, letter_salutation, phone1, phone1_note, phone2, phone2_note,
   mobile, mobile_note, email, email_note, nation, joined_at, member_until,
-  note, marital_status, title, assigned_club_bank_id
+  note, marital_status, title, assigned_club_bank_id, fee_group_id, fee_payer_member_id
 ) VALUES (
   $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-  $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28
+  $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30
 )
-RETURNING id, club_id, member_number, first_name, last_name, birth_date, gender, street_house_number, postal_code, city, honorary, status, salutation, letter_salutation, phone1, phone1_note, phone2, phone2_note, mobile, mobile_note, email, email_note, nation, joined_at, member_until, note, marital_status, title, created_at, updated_at, archived_at, user_id, assigned_club_bank_id
+RETURNING id, club_id, member_number, first_name, last_name, birth_date, gender, street_house_number, postal_code, city, honorary, status, salutation, letter_salutation, phone1, phone1_note, phone2, phone2_note, mobile, mobile_note, email, email_note, nation, joined_at, member_until, note, marital_status, title, created_at, updated_at, archived_at, user_id, assigned_club_bank_id, fee_group_id, fee_payer_member_id
 `
 
 type CreateMemberParams struct {
@@ -54,6 +66,8 @@ type CreateMemberParams struct {
 	MaritalStatus      pgtype.Text `json:"marital_status"`
 	Title              pgtype.Text `json:"title"`
 	AssignedClubBankID pgtype.UUID `json:"assigned_club_bank_id"`
+	FeeGroupID         pgtype.UUID `json:"fee_group_id"`
+	FeePayerMemberID   pgtype.UUID `json:"fee_payer_member_id"`
 }
 
 func (q *Queries) CreateMember(ctx context.Context, arg CreateMemberParams) (Member, error) {
@@ -86,6 +100,8 @@ func (q *Queries) CreateMember(ctx context.Context, arg CreateMemberParams) (Mem
 		arg.MaritalStatus,
 		arg.Title,
 		arg.AssignedClubBankID,
+		arg.FeeGroupID,
+		arg.FeePayerMemberID,
 	)
 	var i Member
 	err := row.Scan(
@@ -122,6 +138,8 @@ func (q *Queries) CreateMember(ctx context.Context, arg CreateMemberParams) (Mem
 		&i.ArchivedAt,
 		&i.UserID,
 		&i.AssignedClubBankID,
+		&i.FeeGroupID,
+		&i.FeePayerMemberID,
 	)
 	return i, err
 }
@@ -267,7 +285,7 @@ func (q *Queries) GetMemberBankAccountByIBAN(ctx context.Context, arg GetMemberB
 }
 
 const getMemberByID = `-- name: GetMemberByID :one
-SELECT id, club_id, member_number, first_name, last_name, birth_date, gender, street_house_number, postal_code, city, honorary, status, salutation, letter_salutation, phone1, phone1_note, phone2, phone2_note, mobile, mobile_note, email, email_note, nation, joined_at, member_until, note, marital_status, title, created_at, updated_at, archived_at, user_id, assigned_club_bank_id FROM members
+SELECT id, club_id, member_number, first_name, last_name, birth_date, gender, street_house_number, postal_code, city, honorary, status, salutation, letter_salutation, phone1, phone1_note, phone2, phone2_note, mobile, mobile_note, email, email_note, nation, joined_at, member_until, note, marital_status, title, created_at, updated_at, archived_at, user_id, assigned_club_bank_id, fee_group_id, fee_payer_member_id FROM members
 WHERE id = $1 AND club_id = $2 LIMIT 1
 `
 
@@ -313,12 +331,14 @@ func (q *Queries) GetMemberByID(ctx context.Context, arg GetMemberByIDParams) (M
 		&i.ArchivedAt,
 		&i.UserID,
 		&i.AssignedClubBankID,
+		&i.FeeGroupID,
+		&i.FeePayerMemberID,
 	)
 	return i, err
 }
 
 const getMemberByUserID = `-- name: GetMemberByUserID :one
-SELECT id, club_id, member_number, first_name, last_name, birth_date, gender, street_house_number, postal_code, city, honorary, status, salutation, letter_salutation, phone1, phone1_note, phone2, phone2_note, mobile, mobile_note, email, email_note, nation, joined_at, member_until, note, marital_status, title, created_at, updated_at, archived_at, user_id, assigned_club_bank_id FROM members
+SELECT id, club_id, member_number, first_name, last_name, birth_date, gender, street_house_number, postal_code, city, honorary, status, salutation, letter_salutation, phone1, phone1_note, phone2, phone2_note, mobile, mobile_note, email, email_note, nation, joined_at, member_until, note, marital_status, title, created_at, updated_at, archived_at, user_id, assigned_club_bank_id, fee_group_id, fee_payer_member_id FROM members
 WHERE user_id = $1 LIMIT 1
 `
 
@@ -359,13 +379,18 @@ func (q *Queries) GetMemberByUserID(ctx context.Context, userID pgtype.UUID) (Me
 		&i.ArchivedAt,
 		&i.UserID,
 		&i.AssignedClubBankID,
+		&i.FeeGroupID,
+		&i.FeePayerMemberID,
 	)
 	return i, err
 }
 
 const getMemberDetails = `-- name: GetMemberDetails :one
 SELECT 
-    m.id, m.club_id, m.member_number, m.first_name, m.last_name, m.birth_date, m.gender, m.street_house_number, m.postal_code, m.city, m.honorary, m.status, m.salutation, m.letter_salutation, m.phone1, m.phone1_note, m.phone2, m.phone2_note, m.mobile, m.mobile_note, m.email, m.email_note, m.nation, m.joined_at, m.member_until, m.note, m.marital_status, m.title, m.created_at, m.updated_at, m.archived_at, m.user_id, m.assigned_club_bank_id,
+    m.id, m.club_id, m.member_number, m.first_name, m.last_name, m.birth_date, m.gender, m.street_house_number, m.postal_code, m.city, m.honorary, m.status, m.salutation, m.letter_salutation, m.phone1, m.phone1_note, m.phone2, m.phone2_note, m.mobile, m.mobile_note, m.email, m.email_note, m.nation, m.joined_at, m.member_until, m.note, m.marital_status, m.title, m.created_at, m.updated_at, m.archived_at, m.user_id, m.assigned_club_bank_id, m.fee_group_id, m.fee_payer_member_id,
+    COALESCE(fg.name, '') AS fee_group_name,
+    fg.amount AS fee_group_amount,
+    COALESCE(p.first_name || ' ' || p.last_name, '')::text AS fee_payer_name,
     COALESCE(b.iban, '') AS iban,
     COALESCE(b.account_holder, '') AS account_holder,
     COALESCE(b.sepa_mandate_available, false) AS sepa_mandate_granted,
@@ -390,6 +415,8 @@ LEFT JOIN (
     FROM membership_fees
     ORDER BY member_id, starts_at DESC
 ) f ON m.id = f.member_id
+LEFT JOIN fee_groups fg ON fg.id = m.fee_group_id
+LEFT JOIN members p ON p.id = m.fee_payer_member_id
 WHERE m.id = $1 AND m.club_id = $2
 `
 
@@ -432,6 +459,11 @@ type GetMemberDetailsRow struct {
 	ArchivedAt         pgtype.Timestamptz `json:"archived_at"`
 	UserID             pgtype.UUID        `json:"user_id"`
 	AssignedClubBankID pgtype.UUID        `json:"assigned_club_bank_id"`
+	FeeGroupID         pgtype.UUID        `json:"fee_group_id"`
+	FeePayerMemberID   pgtype.UUID        `json:"fee_payer_member_id"`
+	FeeGroupName       string             `json:"fee_group_name"`
+	FeeGroupAmount     pgtype.Numeric     `json:"fee_group_amount"`
+	FeePayerName       string             `json:"fee_payer_name"`
 	Iban               string             `json:"iban"`
 	AccountHolder      string             `json:"account_holder"`
 	SepaMandateGranted bool               `json:"sepa_mandate_granted"`
@@ -484,6 +516,11 @@ func (q *Queries) GetMemberDetails(ctx context.Context, arg GetMemberDetailsPara
 		&i.ArchivedAt,
 		&i.UserID,
 		&i.AssignedClubBankID,
+		&i.FeeGroupID,
+		&i.FeePayerMemberID,
+		&i.FeeGroupName,
+		&i.FeeGroupAmount,
+		&i.FeePayerName,
 		&i.Iban,
 		&i.AccountHolder,
 		&i.SepaMandateGranted,
@@ -556,9 +593,55 @@ func (q *Queries) GetMemberStatistics(ctx context.Context, arg GetMemberStatisti
 	return items, nil
 }
 
+const listFeeDependants = `-- name: ListFeeDependants :many
+SELECT id, member_number, first_name, last_name FROM members
+WHERE fee_payer_member_id = $1 AND club_id = $2
+ORDER BY last_name, first_name
+`
+
+type ListFeeDependantsParams struct {
+	FeePayerMemberID pgtype.UUID `json:"fee_payer_member_id"`
+	ClubID           pgtype.UUID `json:"club_id"`
+}
+
+type ListFeeDependantsRow struct {
+	ID           pgtype.UUID `json:"id"`
+	MemberNumber string      `json:"member_number"`
+	FirstName    string      `json:"first_name"`
+	LastName     string      `json:"last_name"`
+}
+
+func (q *Queries) ListFeeDependants(ctx context.Context, arg ListFeeDependantsParams) ([]ListFeeDependantsRow, error) {
+	rows, err := q.db.Query(ctx, listFeeDependants, arg.FeePayerMemberID, arg.ClubID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListFeeDependantsRow
+	for rows.Next() {
+		var i ListFeeDependantsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.MemberNumber,
+			&i.FirstName,
+			&i.LastName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listMemberDetails = `-- name: ListMemberDetails :many
 SELECT 
-    m.id, m.club_id, m.member_number, m.first_name, m.last_name, m.birth_date, m.gender, m.street_house_number, m.postal_code, m.city, m.honorary, m.status, m.salutation, m.letter_salutation, m.phone1, m.phone1_note, m.phone2, m.phone2_note, m.mobile, m.mobile_note, m.email, m.email_note, m.nation, m.joined_at, m.member_until, m.note, m.marital_status, m.title, m.created_at, m.updated_at, m.archived_at, m.user_id, m.assigned_club_bank_id,
+    m.id, m.club_id, m.member_number, m.first_name, m.last_name, m.birth_date, m.gender, m.street_house_number, m.postal_code, m.city, m.honorary, m.status, m.salutation, m.letter_salutation, m.phone1, m.phone1_note, m.phone2, m.phone2_note, m.mobile, m.mobile_note, m.email, m.email_note, m.nation, m.joined_at, m.member_until, m.note, m.marital_status, m.title, m.created_at, m.updated_at, m.archived_at, m.user_id, m.assigned_club_bank_id, m.fee_group_id, m.fee_payer_member_id,
+    COALESCE(fg.name, '') AS fee_group_name,
+    fg.amount AS fee_group_amount,
+    COALESCE(p.first_name || ' ' || p.last_name, '')::text AS fee_payer_name,
     COALESCE(b.iban, '') AS iban,
     COALESCE(b.account_holder, '') AS account_holder,
     COALESCE(b.sepa_mandate_available, false) AS sepa_mandate_granted,
@@ -583,6 +666,8 @@ LEFT JOIN (
     FROM membership_fees
     ORDER BY member_id, starts_at DESC
 ) f ON m.id = f.member_id
+LEFT JOIN fee_groups fg ON fg.id = m.fee_group_id
+LEFT JOIN members p ON p.id = m.fee_payer_member_id
 WHERE m.club_id = $1
 ORDER BY m.last_name, m.first_name
 `
@@ -621,6 +706,11 @@ type ListMemberDetailsRow struct {
 	ArchivedAt         pgtype.Timestamptz `json:"archived_at"`
 	UserID             pgtype.UUID        `json:"user_id"`
 	AssignedClubBankID pgtype.UUID        `json:"assigned_club_bank_id"`
+	FeeGroupID         pgtype.UUID        `json:"fee_group_id"`
+	FeePayerMemberID   pgtype.UUID        `json:"fee_payer_member_id"`
+	FeeGroupName       string             `json:"fee_group_name"`
+	FeeGroupAmount     pgtype.Numeric     `json:"fee_group_amount"`
+	FeePayerName       string             `json:"fee_payer_name"`
 	Iban               string             `json:"iban"`
 	AccountHolder      string             `json:"account_holder"`
 	SepaMandateGranted bool               `json:"sepa_mandate_granted"`
@@ -679,6 +769,11 @@ func (q *Queries) ListMemberDetails(ctx context.Context, clubID pgtype.UUID) ([]
 			&i.ArchivedAt,
 			&i.UserID,
 			&i.AssignedClubBankID,
+			&i.FeeGroupID,
+			&i.FeePayerMemberID,
+			&i.FeeGroupName,
+			&i.FeeGroupAmount,
+			&i.FeePayerName,
 			&i.Iban,
 			&i.AccountHolder,
 			&i.SepaMandateGranted,
@@ -703,8 +798,33 @@ func (q *Queries) ListMemberDetails(ctx context.Context, clubID pgtype.UUID) ([]
 	return items, nil
 }
 
+const listMemberNumbers = `-- name: ListMemberNumbers :many
+SELECT member_number FROM members
+WHERE club_id = $1
+`
+
+func (q *Queries) ListMemberNumbers(ctx context.Context, clubID pgtype.UUID) ([]string, error) {
+	rows, err := q.db.Query(ctx, listMemberNumbers, clubID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var member_number string
+		if err := rows.Scan(&member_number); err != nil {
+			return nil, err
+		}
+		items = append(items, member_number)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listMembers = `-- name: ListMembers :many
-SELECT id, club_id, member_number, first_name, last_name, birth_date, gender, street_house_number, postal_code, city, honorary, status, salutation, letter_salutation, phone1, phone1_note, phone2, phone2_note, mobile, mobile_note, email, email_note, nation, joined_at, member_until, note, marital_status, title, created_at, updated_at, archived_at, user_id, assigned_club_bank_id FROM members
+SELECT id, club_id, member_number, first_name, last_name, birth_date, gender, street_house_number, postal_code, city, honorary, status, salutation, letter_salutation, phone1, phone1_note, phone2, phone2_note, mobile, mobile_note, email, email_note, nation, joined_at, member_until, note, marital_status, title, created_at, updated_at, archived_at, user_id, assigned_club_bank_id, fee_group_id, fee_payer_member_id FROM members
 WHERE club_id = $1
 ORDER BY last_name, first_name
 `
@@ -752,6 +872,80 @@ func (q *Queries) ListMembers(ctx context.Context, clubID pgtype.UUID) ([]Member
 			&i.ArchivedAt,
 			&i.UserID,
 			&i.AssignedClubBankID,
+			&i.FeeGroupID,
+			&i.FeePayerMemberID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const searchMembers = `-- name: SearchMembers :many
+SELECT id, club_id, member_number, first_name, last_name, birth_date, gender, street_house_number, postal_code, city, honorary, status, salutation, letter_salutation, phone1, phone1_note, phone2, phone2_note, mobile, mobile_note, email, email_note, nation, joined_at, member_until, note, marital_status, title, created_at, updated_at, archived_at, user_id, assigned_club_bank_id, fee_group_id, fee_payer_member_id FROM members
+WHERE club_id = $1
+  AND NOT EXISTS (
+    SELECT 1 FROM unnest($2::text[]) AS term
+    WHERE concat_ws(' ', member_number, first_name, last_name, street_house_number, postal_code, city, email, phone1, phone2, mobile) NOT ILIKE '%' || term || '%'
+  )
+ORDER BY last_name, first_name
+`
+
+type SearchMembersParams struct {
+	ClubID pgtype.UUID `json:"club_id"`
+	Terms  []string    `json:"terms"`
+}
+
+// Every term must occur (case-insensitive, substring) in at least one of the searchable fields.
+func (q *Queries) SearchMembers(ctx context.Context, arg SearchMembersParams) ([]Member, error) {
+	rows, err := q.db.Query(ctx, searchMembers, arg.ClubID, arg.Terms)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Member
+	for rows.Next() {
+		var i Member
+		if err := rows.Scan(
+			&i.ID,
+			&i.ClubID,
+			&i.MemberNumber,
+			&i.FirstName,
+			&i.LastName,
+			&i.BirthDate,
+			&i.Gender,
+			&i.StreetHouseNumber,
+			&i.PostalCode,
+			&i.City,
+			&i.Honorary,
+			&i.Status,
+			&i.Salutation,
+			&i.LetterSalutation,
+			&i.Phone1,
+			&i.Phone1Note,
+			&i.Phone2,
+			&i.Phone2Note,
+			&i.Mobile,
+			&i.MobileNote,
+			&i.Email,
+			&i.EmailNote,
+			&i.Nation,
+			&i.JoinedAt,
+			&i.MemberUntil,
+			&i.Note,
+			&i.MaritalStatus,
+			&i.Title,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.ArchivedAt,
+			&i.UserID,
+			&i.AssignedClubBankID,
+			&i.FeeGroupID,
+			&i.FeePayerMemberID,
 		); err != nil {
 			return nil, err
 		}
@@ -793,9 +987,11 @@ SET
   marital_status = $27,
   title = $28,
   assigned_club_bank_id = $29,
+  fee_group_id = $30,
+  fee_payer_member_id = $31,
   updated_at = NOW()
 WHERE id = $1 AND club_id = $2
-RETURNING id, club_id, member_number, first_name, last_name, birth_date, gender, street_house_number, postal_code, city, honorary, status, salutation, letter_salutation, phone1, phone1_note, phone2, phone2_note, mobile, mobile_note, email, email_note, nation, joined_at, member_until, note, marital_status, title, created_at, updated_at, archived_at, user_id, assigned_club_bank_id
+RETURNING id, club_id, member_number, first_name, last_name, birth_date, gender, street_house_number, postal_code, city, honorary, status, salutation, letter_salutation, phone1, phone1_note, phone2, phone2_note, mobile, mobile_note, email, email_note, nation, joined_at, member_until, note, marital_status, title, created_at, updated_at, archived_at, user_id, assigned_club_bank_id, fee_group_id, fee_payer_member_id
 `
 
 type UpdateMemberParams struct {
@@ -828,6 +1024,8 @@ type UpdateMemberParams struct {
 	MaritalStatus      pgtype.Text `json:"marital_status"`
 	Title              pgtype.Text `json:"title"`
 	AssignedClubBankID pgtype.UUID `json:"assigned_club_bank_id"`
+	FeeGroupID         pgtype.UUID `json:"fee_group_id"`
+	FeePayerMemberID   pgtype.UUID `json:"fee_payer_member_id"`
 }
 
 func (q *Queries) UpdateMember(ctx context.Context, arg UpdateMemberParams) (Member, error) {
@@ -861,6 +1059,8 @@ func (q *Queries) UpdateMember(ctx context.Context, arg UpdateMemberParams) (Mem
 		arg.MaritalStatus,
 		arg.Title,
 		arg.AssignedClubBankID,
+		arg.FeeGroupID,
+		arg.FeePayerMemberID,
 	)
 	var i Member
 	err := row.Scan(
@@ -897,6 +1097,8 @@ func (q *Queries) UpdateMember(ctx context.Context, arg UpdateMemberParams) (Mem
 		&i.ArchivedAt,
 		&i.UserID,
 		&i.AssignedClubBankID,
+		&i.FeeGroupID,
+		&i.FeePayerMemberID,
 	)
 	return i, err
 }
@@ -912,9 +1114,13 @@ SET
   mandate_type = $8,
   mandate_issued_at = $9,
   mandate_kind = $10,
-  next_direct_debit_type = $11,
-  last_used_at = $12,
-  mandate_valid_until = $13,
+  next_direct_debit_type = CASE
+    WHEN iban = $4 AND mandate_reference IS NOT DISTINCT FROM $7 THEN next_direct_debit_type
+    ELSE 'first' END,
+  last_used_at = CASE
+    WHEN iban = $4 AND mandate_reference IS NOT DISTINCT FROM $7 THEN last_used_at
+    ELSE NULL END,
+  mandate_valid_until = $11,
   updated_at = NOW()
 WHERE id = $1 AND member_id = $2
 RETURNING id, member_id, account_holder, iban, bic, sepa_mandate_available, mandate_reference, mandate_type, mandate_issued_at, mandate_kind, next_direct_debit_type, last_used_at, mandate_valid_until, created_at, updated_at
@@ -931,11 +1137,10 @@ type UpdateMemberBankAccountParams struct {
 	MandateType          string      `json:"mandate_type"`
 	MandateIssuedAt      pgtype.Date `json:"mandate_issued_at"`
 	MandateKind          string      `json:"mandate_kind"`
-	NextDirectDebitType  string      `json:"next_direct_debit_type"`
-	LastUsedAt           pgtype.Date `json:"last_used_at"`
 	MandateValidUntil    pgtype.Date `json:"mandate_valid_until"`
 }
 
+// The direct debit sequence (first/followup) and last usage are only reset when the IBAN or mandate changes.
 func (q *Queries) UpdateMemberBankAccount(ctx context.Context, arg UpdateMemberBankAccountParams) (MemberBankAccount, error) {
 	row := q.db.QueryRow(ctx, updateMemberBankAccount,
 		arg.ID,
@@ -948,8 +1153,6 @@ func (q *Queries) UpdateMemberBankAccount(ctx context.Context, arg UpdateMemberB
 		arg.MandateType,
 		arg.MandateIssuedAt,
 		arg.MandateKind,
-		arg.NextDirectDebitType,
-		arg.LastUsedAt,
 		arg.MandateValidUntil,
 	)
 	var i MemberBankAccount

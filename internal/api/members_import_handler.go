@@ -151,7 +151,7 @@ func (s *Server) handleImportMembers(w http.ResponseWriter, r *http.Request) {
 		// Insert Member
 		member, err := s.Queries.CreateMember(ctx, createMemberParams)
 		if err != nil {
-			response.Errors = append(response.Errors, fmt.Sprintf("Line %d: Database error creating member: %v", line, err))
+			response.Errors = append(response.Errors, fmt.Sprintf("Line %d: Database error creating member: %s", line, dbErrorMessage(err)))
 			continue
 		}
 
@@ -214,7 +214,7 @@ func (s *Server) handleImportMembers(w http.ResponseWriter, r *http.Request) {
 				MandateValidUntil:    mandateValidUntil,
 			})
 			if err != nil {
-				response.Errors = append(response.Errors, fmt.Sprintf("Line %d: Error creating bank account: %v", line, err))
+				response.Errors = append(response.Errors, fmt.Sprintf("Line %d: Error creating bank account: %s", line, dbErrorMessage(err)))
 			}
 		}
 
@@ -249,7 +249,7 @@ func (s *Server) handleImportMembers(w http.ResponseWriter, r *http.Request) {
 					EndsAt:        pgtype.Date{Valid: false},
 				})
 				if err != nil {
-					response.Errors = append(response.Errors, fmt.Sprintf("Line %d: Error creating fee: %v", line, err))
+					response.Errors = append(response.Errors, fmt.Sprintf("Line %d: Error creating fee: %s", line, dbErrorMessage(err)))
 				}
 			}
 		}

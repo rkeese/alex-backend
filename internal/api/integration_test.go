@@ -21,6 +21,8 @@ import (
 var testQueries *database.Queries
 var testPool *pgxpool.Pool
 
+func strPtr(s string) *string { return &s }
+
 func TestMain(m *testing.M) {
 	// Load configuration
 	cfg, err := config.LoadConfig("../../config/config.json")
@@ -50,7 +52,7 @@ func TestCreateClubIntegration(t *testing.T) {
 		t.Skip("Skipping integration test: database not connected")
 	}
 
-	server := NewServer(testQueries, testPool)
+	server := NewServer(testQueries, testPool, nil)
 
 	// 1. Generate a token
 	token, err := auth.GenerateToken(uuid.New(), "test@example.com", true, false, nil)
@@ -61,16 +63,16 @@ func TestCreateClubIntegration(t *testing.T) {
 		RegisteredAssociation:     true,
 		Name:                      "API Integration Club",
 		Type:                      "music_club",
-		Number:                    "999",
-		StreetHouseNumber:         "Music Lane 1",
-		PostalCode:                "54321",
-		City:                      "Music City",
-		TaxOfficeName:             "Tax Office",
-		TaxOfficeTaxNumber:        "999/888/777",
-		TaxOfficeAssessmentPeriod: "2024",
-		TaxOfficePurpose:          "Charity",
-		TaxOfficeDecisionDate:     "2024-01-01",
-		TaxOfficeDecisionType:     "Notice",
+		Number:                    strPtr("999"),
+		StreetHouseNumber:         strPtr("Music Lane 1"),
+		PostalCode:                strPtr("54321"),
+		City:                      strPtr("Music City"),
+		TaxOfficeName:             strPtr("Tax Office"),
+		TaxOfficeTaxNumber:        strPtr("999/888/777"),
+		TaxOfficeAssessmentPeriod: strPtr("2024"),
+		TaxOfficePurpose:          strPtr("Charity"),
+		TaxOfficeDecisionDate:     strPtr("2024-01-01"),
+		TaxOfficeDecisionType:     strPtr("Notice"),
 	}
 
 	bodyBytes, _ := json.Marshal(reqBody)

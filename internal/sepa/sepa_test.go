@@ -2,6 +2,7 @@ package sepa
 
 import (
 	"encoding/xml"
+	"strings"
 	"testing"
 	"time"
 
@@ -59,7 +60,7 @@ func TestGenerateSEPA(t *testing.T) {
 	// Validate Group Header
 	assert.Equal(t, config.MessageID, doc.CstmrDrctDbtInitn.GrpHdr.MsgId)
 	assert.Equal(t, 2, doc.CstmrDrctDbtInitn.GrpHdr.NbOfTxs)
-	assert.Equal(t, 30.00, doc.CstmrDrctDbtInitn.GrpHdr.CtrlSum)
+	assert.Equal(t, Decimal(30.00), doc.CstmrDrctDbtInitn.GrpHdr.CtrlSum)
 
 	// Validate Payment Info
 	assert.Equal(t, 1, len(doc.CstmrDrctDbtInitn.PmtInf))
@@ -76,4 +77,35 @@ func TestGenerateSEPA(t *testing.T) {
 	tx2 := pmtInf.DrctDbtTxInf[1]
 	// Verify UUID sanitization (hyphens removed)
 	assert.Equal(t, "b75da5d5a5f047fb9e33cd26ebcfea26", tx2.PmtId.EndToEndId)
+}
+
+func TestGenerateSEPA_FollowupSequenceAndFieldLengths(t *testing.T) {
+	longText := "Mitgliedsbeitrag 2027: " + strings.Repeat("Jürgen Müller, ", 12)
+	group := PaymentGroup{
+		CreditorName: "Test Club",
+		CreditorIBAN: "DE1234567890",
+		CreditorID:   "DE98ZZZ09999999999",
+		SequenceType: "followup", // database value after the first collection
+		Transactions: []Transaction{{
+			EndToEndID:     "TX-1",
+			Amount:         130,
+			DebtorName:     strings.Repeat("Name ", 20),
+			DebtorIBAN:     "DE0987654321",
+			MandateID:      "M-1",
+			MandateDate:    time.Now(),
+			RemittanceInfo: longText,
+		}},
+	}
+
+	xmlBytes, err := GenerateSEPA(Config{MessageID: "MSG-2", InitiatorName: "Club", CollectionDate: time.Now()}, []PaymentGroup{group})
+	assert.NoError(t, err)
+	var doc Document
+	assert.NoError(t, xml.Unmarshal(xmlBytes, &doc))
+
+	pmtInf := doc.CstmrDrctDbtInitn.PmtInf[0]
+	assert.Equal(t, "RCUR", pmtInf.PmtTpInf.SeqTp)
+	tx := pmtInf.DrctDbtTxInf[0]
+	assert.LessOrEqual(t, len([]rune(tx.RmtInf.Ustrd)), 140)
+	assert.True(t, strings.HasPrefix(tx.RmtInf.Ustrd, "Mitgliedsbeitrag 2027: Juergen Mueller"))
+	assert.LessOrEqual(t, len([]rune(tx.Dbtr.Nm)), 70)
 }

@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"log"
 	"net/http"
 
 	"github.com/google/uuid"
@@ -89,6 +90,11 @@ func (s *Server) handleCreateClub(w http.ResponseWriter, r *http.Request) {
 		}
 		http.Error(w, "Failed to create club: "+err.Error(), http.StatusInternalServerError)
 		return
+	}
+
+	// Default fee groups (backlog #4)
+	if err := s.Queries.SeedDefaultFeeGroups(r.Context(), club.ID); err != nil {
+		log.Printf("WARN: failed to create default fee groups for club %s: %v", uuidToString(club.ID), err)
 	}
 
 	// Assign 'admin' role to the creator

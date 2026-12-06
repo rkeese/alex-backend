@@ -115,6 +115,14 @@ type ClubBankAccount struct {
 	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
 }
 
+type ClubFeeSetting struct {
+	ClubID    pgtype.UUID        `json:"club_id"`
+	DueMonth  int16              `json:"due_month"`
+	DueDay    int16              `json:"due_day"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
+}
+
 type ContactPerson struct {
 	ID                        pgtype.UUID        `json:"id"`
 	MemberID                  pgtype.UUID        `json:"member_id"`
@@ -202,6 +210,35 @@ type FeeAccountMapping struct {
 	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
 }
 
+type FeeCollection struct {
+	ID                 pgtype.UUID        `json:"id"`
+	ClubID             pgtype.UUID        `json:"club_id"`
+	SepaExportID       pgtype.UUID        `json:"sepa_export_id"`
+	MemberID           pgtype.UUID        `json:"member_id"`
+	PayerMemberID      pgtype.UUID        `json:"payer_member_id"`
+	PayerBankAccountID pgtype.UUID        `json:"payer_bank_account_id"`
+	FeeYear            int32              `json:"fee_year"`
+	Amount             pgtype.Numeric     `json:"amount"`
+	SequenceType       string             `json:"sequence_type"`
+	CollectionDate     pgtype.Date        `json:"collection_date"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+}
+
+type FeeGroup struct {
+	ID          pgtype.UUID        `json:"id"`
+	ClubID      pgtype.UUID        `json:"club_id"`
+	Name        string             `json:"name"`
+	Description pgtype.Text        `json:"description"`
+	Amount      pgtype.Numeric     `json:"amount"`
+	Assignment  string             `json:"assignment"`
+	MinAge      pgtype.Int4        `json:"min_age"`
+	MaxAge      pgtype.Int4        `json:"max_age"`
+	IsActive    bool               `json:"is_active"`
+	SortOrder   int32              `json:"sort_order"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt   pgtype.Timestamptz `json:"updated_at"`
+}
+
 type FinanceStatement struct {
 	ID        pgtype.UUID        `json:"id"`
 	ClubID    pgtype.UUID        `json:"club_id"`
@@ -247,6 +284,8 @@ type Member struct {
 	ArchivedAt         pgtype.Timestamptz `json:"archived_at"`
 	UserID             pgtype.UUID        `json:"user_id"`
 	AssignedClubBankID pgtype.UUID        `json:"assigned_club_bank_id"`
+	FeeGroupID         pgtype.UUID        `json:"fee_group_id"`
+	FeePayerMemberID   pgtype.UUID        `json:"fee_payer_member_id"`
 }
 
 type MemberBankAccount struct {
@@ -333,6 +372,16 @@ type Role struct {
 type RolePermission struct {
 	RoleID       pgtype.UUID `json:"role_id"`
 	PermissionID pgtype.UUID `json:"permission_id"`
+}
+
+type SepaExport struct {
+	ID               pgtype.UUID        `json:"id"`
+	ClubID           pgtype.UUID        `json:"club_id"`
+	ExecutionDate    pgtype.Date        `json:"execution_date"`
+	FeeYear          int32              `json:"fee_year"`
+	TransactionCount int32              `json:"transaction_count"`
+	TotalAmount      pgtype.Numeric     `json:"total_amount"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 }
 
 type User struct {

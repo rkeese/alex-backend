@@ -1,21 +1,1661 @@
 Backlog-Liste für Alex-Club
 ---------------------------
-- Als Anwender möchte ich die Möglichkeit haben Mitglieder in der Mitgliederliste zu suchen.
-- Als Anwender möchte ich, das beim Anlegen von neuen Mitgliedern die Mitgliedsnummer automatisch vergeben wird.
+1.  Als Anwender möchte ich die Möglichkeit haben Mitglieder in der Mitgliederliste zu suchen.
+2. Als Anwender möchte ich, das beim Anlegen von neuen Mitgliedern die Mitgliedsnummer automatisch vergeben wird.
   Beim Format soll sich die Anwendung  an den bereits vergebenen orientieren.
-- Als Anwender möchte ich die Möglichkeit haben, die Beitragsinformationen mit einem anderen Mitglied zu verlinken.
+3. Als Anwender möchte ich die Möglichkeit haben, die Beitragsinformationen mit einem anderen Mitglied zu verlinken.
   Aktuell muss ich die Beitrags- und Zahlungsinformationen für jedes Mitglied eingeben.
   Bei  verheirateten Paaren und Familien gibt es in der Regel eine Person, die die Zahlungen von den anderen Familienmitgliedern übernimmt.
   Für diese Fälle möchte ich die Möglichkeit in diesen Bereichen eine Referenz auszuwählen.
-- Als Anwender möchte ich die Möglichkeit haben die Beiträge zentral einzustellen und einer Beitragsgruppe zuzuordnen, so dass ich bei jedem Mitglied die Möglichkeit habe, dieses einer Beitragsgruppe zuzuordnen.
+4. Als Anwender möchte ich die Möglichkeit haben die Beiträge zentral einzustellen und einer Beitragsgruppe zuzuordnen, so dass ich bei jedem Mitglied die Möglichkeit habe, dieses einer Beitragsgruppe zuzuordnen.
   Aktuell haben wir folgende Beitragsgruppen:
   + 20€ für Schüler und Jugendliche von 12 bis 16 Jahre
   + 30€ Junioren, Azubis und Studenten von 17 bis 25 Jahre
   + 65€ für Erwachsene
   + 110€ für Ehepaare
-- Als Anwender möchte ich die Fälligkeit von Beitragszahlungen auch zentral einstellen können, so dass ich nicht bei jedem Mitglied bei Einzug des Mitgliedsbeitrag das Fälligkeitsdatum einstellen muss.
+5. Als Anwender möchte ich die Fälligkeit von Beitragszahlungen auch zentral einstellen können, so dass ich nicht bei jedem Mitglied bei Einzug des Mitgliedsbeitrag das Fälligkeitsdatum einstellen muss.
   Ich möchte aber trotzdem noch die Möglichkeit haben einzelne Beiträge zu einem Fälligkeitsdatum einziehen zu können.
   Wenn sich z.B. die Kontonummer eines Mitglieds geändert hat und ich den Beitrag noch nachträglich einziehen muss.
-- Als Anwender möchte ich, dass von ausgetretenen und Ehrenmitgliedern keine Beiträge eingezogen werden.
-- Als Anwender möchte ich klar verständliche Fehlermeldungen angezeigt bekommen und nicht solche wie die Folgende:
+6. Als Anwender möchte ich, dass von ausgetretenen und Ehrenmitgliedern keine Beiträge eingezogen werden.
+7. Als Anwender möchte ich klar verständliche Fehlermeldungen angezeigt bekommen und nicht solche wie die Folgende:
   "Fehler beim Speichern: Failed to create member: ERROR: new row for relation "members" violates check constraint "members_marital_status_check" (SQLSTATE 23514) (500)"
+
+---
+
+Ich möchte im Backend die Grundlage schaffen das die obigen Anforderungen im Frontend implementiert werden
+können. Kannst du analysieren wie umfangreich die Änderungen dafür im Backend sein müssen.
+Bevor wir mit Änderungen starten, möchte ich erst deine Analyse einsehen können.
+
+---
+
+Ich lese zuerst das Backlog und verschaffe mir einen Überblick über die Backend-Struktur.
+
+**Kurz gesagt:** Der Aufwand ist mittel. Zwei Punkte sind klein (6, 7), zwei klein bis mittel (1, 2), und drei betreffen das Beitragsmodell (3, 4, 5). Diese drei sollten wir zusammen planen, weil sie alle `membership_fees`, die Abfrage `GetDueMembershipFees` und den SEPA-Export ändern. Insgesamt sind es etwa 3–4 neue Migrationen, 2 neue Handler-Dateien und Änderungen an `members_handler.go` und `finance_handler.go`. Code-Generierung (sqlc) und Migrations-Runner sind schon eingerichtet.
+
+## Heutiger Stand
+- **Beiträge:** Jedes Mitglied hat eigene Einträge in `membership_fees` mit Betrag, Zeitraum, Fälligkeit und Zahlungsart. Beitragsgruppen gibt es nicht.
+- **Lastschrift:** `GetDueMembershipFees` in `fees.sql` nimmt jeden Beitrag mit `maturity_date <= Ausführungsdatum` und Kontoverbindung aus dem **eigenen** Konto des Mitglieds. Status, Ehrenmitgliedschaft und Austrittsdatum werden dabei nicht geprüft.
+- **Nach einem Einzug wird nichts gespeichert.** Fälligkeit, `last_used_at` und `next_direct_debit_type` (FRST/RCUR) bleiben gleich. Wird der Export wiederholt, werden dieselben Beiträge erneut eingezogen.
+- **Fehler:** Die Handler geben Datenbankfehler als Klartext an das Frontend weiter (`"Failed to create member: "+err.Error()`).
+
+## Bewertung pro Punkt
+
+| # | Anforderung | Aufwand | Backend-Änderungen |
+|---|---|---|---|
+| 1 | Mitgliedersuche | **klein** | Nicht zwingend nötig, weil `GET /members` schon alle Mitglieder liefert. Bei Bedarf kommt ein optionaler Parameter `?q=` dazu (Suche über Name, Mitgliedsnummer, Ort, E-Mail; ILIKE-Abfrage, evtl. ein Index). |
+| 2 | Mitgliedsnummer automatisch vergeben | **klein bis mittel** | Neuer Endpunkt `GET /members/next-number` für die Vorschau im Formular. Beim Anlegen wird bei leerer Nummer automatisch vergeben. Das Format wird aus der höchsten vorhandenen Nummer abgeleitet (Präfix, Zahl, führende Nullen, z. B. `M-0042` → `M-0043`). Bei gleichzeitigem Anlegen hilft ein Retry auf den vorhandenen UNIQUE-Constraint. |
+| 3 | Beitrag mit anderem Mitglied verknüpfen (Zahler) | **mittel** | Neue Spalte, z. B. `members.fee_payer_member_id` (Verweis auf `members`, keine Kette, nur gleicher Verein). Validierung im Create- und Update-Handler. `GetMemberDetails`/`ListMemberDetails` liefern den Zahler mit. **Der SEPA-Export ändert sich:** Konto und Mandat kommen vom Zahler. Man muss entscheiden, ob es eine Sammellastschrift pro Zahler oder eine Buchung pro Familienmitglied gibt. |
+| 4 | Zentrale Beitragsgruppen | **mittel bis groß** | Neue Tabelle `fee_groups` (Verein, Name, Betrag, Zeitraum, Zuordnung, evtl. Alter von/bis) mit kompletten CRUD-Endpunkten, neuem Handler und Rechten. Neue Spalte `members.fee_group_id` oder `membership_fees.fee_group_id`. Der Betrag kommt aus der Gruppe statt aus den Mitgliedsdaten. Die vier Gruppen aus dem Backlog könnten als Startdaten angelegt werden. Optional: Gruppenvorschlag anhand des Alters. |
+| 5 | Zentrale Fälligkeit plus einzelne Nachzüge | **mittel bis groß** | Zentrale Einstellung (pro Verein oder pro Beitragsgruppe, z. B. Stichtag 01.03. und Zeitraum). Die Fälligkeit pro Mitglied wird optional und dient nur noch als Ausnahme. Für eine saubere Lösung braucht es eine **Historie der Einzüge** (neue Tabelle `fee_collections`: Mitglied, Zeitraum, Betrag, Datum, Status). Nur damit lassen sich doppelte Einzüge verhindern, „noch offen“ erkennen und einzelne Beiträge gezielt nachträglich einziehen. Dazu kommen: SEPA-Export mit Auswahl einzelner Mitglieder, Umstellung von FRST auf RCUR nach dem ersten Einzug und Neuschreiben von `GetDueMembershipFees`. |
+| 6 | Kein Einzug bei ausgetretenen und Ehrenmitgliedern | **klein** | Filter in `GetDueMembershipFees`: `status NOT IN ('honorary','inactive')`, `honorary = false` und `member_until` ist leer oder liegt nach dem Ausführungsdatum. Die Änderung ist sofort umsetzbar, auch ohne 3–5. |
+| 7 | Verständliche Fehlermeldungen | **klein bis mittel** | **Ursache des Beispielfehlers:** `stringToPgText` macht aus einem leeren String `""` einen gültigen Wert. Ein leerer Familienstand landet so in der Datenbank und verletzt die CHECK-Regel. Das betrifft auch Geschlecht und Anrede. Lösung: leere Strings als NULL speichern und die erlaubten Werte prüfen, bevor geschrieben wird. Dazu eine zentrale Fehlerbehandlung, die Postgres-Fehler (23505 doppelter Wert, 23514 ungültiger Wert, 23503 Verweis fehlt, 23502 Pflichtfeld fehlt) in deutsche Meldungen übersetzt und technische Details nur ins Log schreibt. Optional ein einheitliches JSON-Format `{error, field, details}`. Das muss mit dem Frontend abgestimmt werden, weil es heute Klartext erwartet. |
+
+## Empfohlene Reihenfolge
+1. **Punkt 7 und 6:** Sofort nutzbar, kleines Risiko, und es erleichtert die Tests der späteren Schritte.
+2. **Punkt 1 und 2:** Unabhängig vom Rest.
+3. **Punkt 4, dann 3, dann 5:** Das Datenmodell für Beitragsgruppen, Zahlerverknüpfung und Einzugshistorie sollte vorher als ein gemeinsamer Entwurf festgelegt werden. Hier steckt der Großteil des Aufwands, besonders im SEPA-Export.
+
+**Hinweise zu Risiken:** Bestehende Beitragsdaten müssen bei 4 und 5 übernommen werden, z. B. vorhandene Beträge den Gruppen zuordnen. Außerdem fehlt in `members_handler.go` bisher fast jede Testabdeckung, deshalb sollten wir neue Tests gleich mitschreiben.
+
+## Vor dem Start zu klären
+- **Punkt 3:** Ein gemeinsamer Lastschrift-Betrag pro Zahler oder eine Buchung pro Mitglied?
+- **Punkt 4:** Beitragsgruppen am Mitglied oder am Beitragseintrag? Sollen sie automatisch nach Alter vorgeschlagen werden? Und „Ehepaare 110 €“: Zahlt dann nur ein Partner und der andere wird mit 0 € verknüpft (das hängt mit Punkt 3 zusammen)?
+- **Punkt 5:** Gilt die Fälligkeit pro Verein oder pro Beitragsgruppe? Soll die Einzugshistorie jetzt schon eingeführt werden?
+- **Punkt 7:** Dürfen wir das Fehlerformat auf JSON umstellen? Das betrifft das Frontend.
+
+Wenn diese Punkte geklärt sind, kann ich mit 7 und 6 anfangen und für 3–5 einen konkreten Entwurf des Datenmodells vorlegen.
+
+---
+
+Wenn wir mit der Umsetzung beginnen brauche ich zu den Änderungen eine Datei die die
+Umsetzungen/Änderungen für das Frontend beschreiben.
+
+Zu "Mitgliedsnummer automatisch vergeben": Das können wir so machen. Die ersten Beitragsdaten
+Nummern sind die Vereinsnummern beim Kreisverband und sollten wie schon aktuell umgesetzt
+konstant bleiben und die dritte Nummer sollte hocjgezählt werden.
+
+Zu 3 "Beitrag mit anderem Mitglied verknüpfen (Zahler)": Es soll nur eine Buchung über den
+Namen der Referenzperson erfolgen. D.h. die Referenzperson bekommt die Mitgliedsbeiträge
+der referenzierten Mitglieder hinzuaddiert. Man könnte jetzt vielleicht noch die Namen
+der Personen, die hinzuaddiert wurden, zum Verwendungszweck hinzuzufügen.
+
+Zu 4 "Zentrale Beitragsgruppen": Ja, so sollten wir es umsetzen. Wenn es am Ende unhandlich
+wird, müssen wir es ggf. noch einmal ändern.
+
+Zu 5 "Zentrale Fälligkeit plus einzelne Nachzüge": Die Einstellung soll pro Verein erfolgen,
+so dass alle Mitglieder eines Vereins befasst werden können.
+
+Zu 7: Ja, JSON passt.
+
+Du kannst mit der Umsetzung von von 7 und 6 beginnen.
+
+---
+
+Ich starte mit Punkt 7 und 6. Zuerst lese ich das aktualisierte Backlog und sehe mir die bestehende Fehlerbehandlung genauer an.
+
+### Punkt 6: Kein Einzug bei Ehren- und ausgetretenen Mitgliedern
+- SEPA-Vorschau und Lastschriftdatei lassen jetzt diese Mitglieder weg: Ehrenmitglieder, Status `inactive`, Austrittsdatum vor dem Ausführungsdatum und archivierte Mitglieder.
+- Passive Mitglieder zahlen weiterhin. Bitte bestätige, dass `inactive` bei euch „ausgetreten“ bedeutet.
+
+API.md und CHANGELOG sind ebenfalls aktualisiert.
+
+### Hinweise
+- **Englische Texte:** Außerhalb der Mitgliederverwaltung sind einige Fehlertexte noch englisch, z. B. „Forbidden“. Das Format ist überall gleich, die Texte übersetze ich schrittweise.
+- **sqlc:** `sqlc generate` bricht im Projekt ab, weil `finance.sql` und `statements.sql` auf eine Spalte `club_bank_account_id` verweisen, die es im Schema nicht gibt. Das war schon vorher so. Den generierten Code für meine Abfrage habe ich deshalb von Hand angepasst.
+- **Tests:** Zwei veraltete Testdateien in `internal/api` habe ich angepasst, damit die neuen Tests laufen. In den Paketen `auth`, `database` und `sepa` sind die Tests ebenfalls kaputt. Die habe ich nicht angefasst.
+- **Integrationstest:** `go test ./internal/api/` ohne Filter legt einen Verein in deiner lokalen Datenbank an. Ich habe deshalb nur gezielt einzelne Tests laufen lassen.
+- **Bestehender Fehler im Import:** Der CSV-Import speichert Beiträge mit der Zuordnung `"auto"`. Die Datenbank lässt diesen Wert nicht zu, deshalb schlägt die Anlage importierter Beiträge immer fehl. Das ist nicht Teil dieser Änderung; jetzt erscheint wenigstens eine verständliche Meldung.
+
+Als Nächstes kann ich Punkt 1 und 2 umsetzen (Suche und automatische Mitgliedsnummer), oder zuerst den Entwurf des Datenmodells für Punkt 3–5 vorlegen.
+
+---
+
+Ja, du kannst mit den nächsten Punkten fortfahren, bitte ergänze auch die Anweisungen/Informationen für das Frontend in der Datei `20261206_frontend_backlog_changes.md`
+
+---
+
+Ich lese zuerst die Ergänzungen im Backlog und schaue mir dann das Format der Mitgliedsnummern an.
+
+Read , lines 85 to 118
+Completed with input: {
+  "path": "C:\\Users\\Raimund.Keese\\go\\src\\github.com\\rkeese\\alex-backend\\backlog.txt",
+  "view_range": [
+    85,
+    118
+  ]
+}
+
+Ran terminal command: Get-Content doc\20260106_club_member.csv -TotalCount 6; Select-String -Path doc\20251230_mitgliederdaten.txt -Pattern 'Mitgliedsn' | Select-Object -First 5
+
+Ran terminal command: Get-Content migrations\002_seed_data.sql | Select-String -Pattern 'INSERT INTO clubs' -Context 0,6; Get-Content doc\20251230_vereinsdaten.txt -TotalCount 15; Get-Content doc\20251230_mitgliederdaten.txt -TotalCount 8
+
+Search for `ListMembers\(|ListMemberDetails\(`
+
+Edit 
+
+Wie bei Punkt 6 erzeuge ich den Code isoliert mit sqlc und prüfe, dass sich am vorhandenen Code nur die neuen Abfragen ändern.
+
+Ran terminal command: $tmp = "c:\Users\Raimund.Keese\.copilot\session-state\3d2c6665-9a68-404d-b368-1d660cdd5a10\files\sqlc-check"
+New-Item -ItemType Directory -Force "$tmp\queries" | Out-Null
+Copy-Item -Recurse -Force migrations "$tmp\migrations"; Copy-Item queries\members.sql "$tmp\queries\"
+@"
+version: "2"
+sql:
+  - schema: "migrations"
+    queries: "queries"
+    engine: "postgresql"
+    gen:
+      go:
+        package: "database"
+        out: "out"
+        sql_package: "pgx/v5"
+        emit_json_tags: true
+        emit_interface: true
+"@ | Set-Content "$tmp\sqlc.yaml"
+Push-Location $tmp; sqlc generate; "sqlc exit: $LASTEXITCODE"; Pop-Location
+git --no-pager diff --no-index --stat -- internal\database\members.sql.go "$tmp\out\members.sql.go"
+Select-String -Path "$tmp\out\querier.go" -Pattern 'SearchMembers|ListMemberNumbers' -Context 1,0
+
+Nur Ergänzungen, keine Änderungen am bestehenden Code. Ich übernehme die Datei und trage die beiden neuen Methoden im Interface ein.
+
+Ran terminal command: $tmp = "c:\Users\Raimund.Keese\.copilot\session-state\3d2c6665-9a68-404d-b368-1d660cdd5a10\files\sqlc-check"
+Copy-Item "$tmp\out\members.sql.go" internal\database\members.sql.go -Force
+Remove-Item -Recurse -Force $tmp
+Select-String -Path internal\database\querier.go -Pattern 'ListMembers\(|RunMigrations|SearchMembers|ResetFailed|SetClubDefault|^\s+S' | Select-Object -First 12 | ForEach-Object { "$($_.LineNumber): $($_.Line)" }
+
+Read , lines 92 to 106
+Completed with input: {
+  "path": "C:\\Users\\Raimund.Keese\\go\\src\\github.com\\rkeese\\alex-backend\\internal\\database\\querier.go",
+  "view_range": [
+    92,
+    106
+  ]
+}
+
+Edit 
+
+Edit 
+
+Search for `type SearchMembersParams`
+
+Jetzt die Go-Logik: Nummernvergabe und Aufbereitung der Suchbegriffe. Dafür prüfe ich kurz den Typ der Vereinsnummer.
+
+Search for `` Number\s+\S+\s+`json:"number"` ``
+
+Create 
+
+Jetzt die Handler-Anpassungen: Suche in der Liste, neuer Endpunkt für die nächste Nummer, automatische Vergabe beim Anlegen und Pflichtfeld beim Ändern.
+
+Edit 
+
+Read , lines 100 to 120
+Completed with input: {
+  "path": "C:\\Users\\Raimund.Keese\\go\\src\\github.com\\rkeese\\alex-backend\\internal\\api\\members_handler.go",
+  "view_range": [
+    100,
+    120
+  ]
+}
+
+Read , lines 196 to 230
+Completed with input: {
+  "path": "C:\\Users\\Raimund.Keese\\go\\src\\github.com\\rkeese\\alex-backend\\internal\\api\\members_handler.go",
+  "view_range": [
+    196,
+    230
+  ]
+}
+
+Edit 
+
+Edit 
+
+Edit 
+
+Edit 
+
+Jetzt die Tests: den bestehenden Validierungstest an das neue Pflichtfeld anpassen und Tests für Nummernvergabe und Suchbegriffe ergänzen.
+
+Edit 
+
+Ran terminal command: go build ./... ; "build exit: $LASTEXITCODE"; go vet ./internal/api/ ./internal/database/ 2>&1 | Select-String -NotMatch 'clubs_test|^#|NativeCommand|CategoryInfo|FullyQualified|In Zeile|^\+|^\s*$'; go test ./internal/api/ -run 'TestJSONErrorMiddleware|TestTranslateDBError|TestValidateMemberRequest|TestNextMemberNumber|TestSearchTerms|TestHandleHealth|TestRoutes' -v 2>&1 | Select-String -Pattern '^(---|ok|FAIL|PASS)|Error'
+
+Build, vet und alle Tests sind grün. Bevor ich die Dokumentation ergänze, prüfe ich, ob die lokale Datenbank inzwischen läuft. Dann könnte ich die Suchabfrage auch an echten Daten testen.
+
+Ran terminal command: (Test-NetConnection localhost -Port 5433 -WarningAction SilentlyContinue).TcpTestSucceeded
+
+Die Datenbank läuft weiterhin nicht. Die Abfragen sind per sqlc gegen das Schema geprüft. Jetzt ergänze ich das Frontend-Dokument, API.md und CHANGELOG.
+
+Edit 
+
+Edit 
+
+Ran terminal command: @'
+
+---
+
+## 1. Mitgliedersuche
+
+`GET /api/v1/members` hat einen neuen, optionalen Query-Parameter `q`. Ohne `q` (oder mit leerem `q`)
+ist das Verhalten unverändert: Es werden alle Mitglieder geliefert. Die Antwortstruktur ist identisch.
+
+```
+GET /api/v1/members?q=muster%20berlin
+```
+
+**Suchlogik:**
+- `q` wird an Leerzeichen in Suchbegriffe zerlegt. **Jeder** Begriff muss vorkommen (UND-Verknüpfung).
+- Groß-/Kleinschreibung wird ignoriert, Teilwörter werden gefunden (`must` findet `Mustermann`).
+- Durchsucht werden: Mitgliedsnummer, Vorname, Nachname, Straße & Hausnummer, PLZ, Ort, E-Mail,
+  Telefon 1, Telefon 2, Mobil.
+- Beispiele: `max muster` findet „Max Mustermann“ (auch `muster max`), `0042` findet `26-021-0042`,
+  `12345 berlin` findet alle Mitglieder aus 12345 Berlin.
+- Sortierung wie bisher nach Nachname, Vorname.
+
+**Frontend:**
+- Suchfeld oberhalb der Mitgliederliste. Die Anfrage mit kurzer Verzögerung senden (Debounce ca. 300 ms),
+  nicht bei jedem Tastendruck.
+- Den Suchbegriff URL-kodieren (`encodeURIComponent`).
+- Wenn die Liste ohnehin vollständig geladen ist, kann alternativ auch clientseitig gefiltert werden.
+  Der Server-Parameter ist vor allem für große Vereine und für spätere Auswahllisten gedacht,
+  z. B. die Auswahl der Referenzperson bei Punkt 3.
+
+```typescript
+export function searchMembers(query: string): Promise<Member[]> {
+  const params = query.trim() ? `?q=${encodeURIComponent(query.trim())}` : '';
+  return api.get<Member[]>(`/api/v1/members${params}`);
+}
+```
+
+---
+
+## 2. Mitgliedsnummer automatisch vergeben
+
+**Format:** Die Mitgliedsnummer besteht aus einem festen Präfix, z. B. die Vereinsnummern beim Kreisverband
+(`26-021-`), und einer laufenden Nummer mit führenden Nullen. Das Backend sucht die höchste laufende Nummer
+und zählt sie um 1 hoch: `26-021-0042` → `26-021-0043`.
+
+- Präfix und Anzahl der Stellen werden von den bereits vergebenen Nummern übernommen.
+- Gibt es mehrere Präfixe, gilt das am häufigsten verwendete. Einzelne abweichende Nummern ändern das Schema nicht.
+- Hat ein Verein noch keine Mitglieder mit Nummer, lautet der Vorschlag `<Vereinsnummer>-0001`
+  bzw. `0001`, wenn keine Vereinsnummer hinterlegt ist.
+
+### 2.1 Neuer Endpunkt: Vorschlag für die nächste Nummer
+
+```
+GET /api/v1/members/next-number
+Headers: Authorization, X-Club-ID
+Berechtigung: members:write
+```
+
+```json
+{ "member_number": "26-021-0043" }
+```
+
+Die Nummer wird dabei **nicht reserviert**, sie ist nur ein Vorschlag.
+
+### 2.2 Mitglied anlegen ohne Nummer
+
+Wird bei `POST /api/v1/members` das Feld `member_number` leer gelassen (`""` oder weggelassen), vergibt das
+Backend die nächste Nummer beim Speichern selbst. Gleichzeitige Anlagen bekommen dabei keine doppelten Nummern.
+Die vergebene Nummer steht in der Antwort (`member_number`).
+
+Wird eine Nummer mitgeschickt, wird sie wie bisher übernommen. Ist sie bereits vergeben, kommt
+`409` mit `code: "duplicate"` und `field: "member_number"`.
+
+Beim **Ändern** (`PUT /api/v1/members/{id}`) ist `member_number` jetzt Pflicht. Eine leere Nummer ergibt
+`400` mit `field: "member_number"`.
+
+### 2.3 Empfohlene Umsetzung im Formular „Neues Mitglied“
+
+1. Beim Öffnen des Formulars `GET /members/next-number` aufrufen und den Wert als **Platzhalter**
+   (grauer Hinweistext) im Feld Mitgliedsnummer anzeigen, z. B. „wird automatisch vergeben (26-021-0043)“.
+2. Lässt der Anwender das Feld leer, `member_number: ""` senden. Das Backend vergibt die Nummer beim Speichern.
+   So gibt es keine Konflikte, wenn zwei Personen gleichzeitig Mitglieder anlegen.
+3. Gibt der Anwender selbst eine Nummer ein, wird diese verwendet.
+4. Nach dem Speichern die Nummer aus der Antwort anzeigen, z. B. „Mitglied 26-021-0043 wurde angelegt“.
+
+> Den Vorschlag nicht als Feldwert vorbelegen. Sonst wird er bei gleichzeitiger Anlage durch zwei Anwender
+> doppelt gesendet, und der zweite bekommt den Fehler „Mitgliedsnummer bereits vergeben“.
+'@ | Add-Content -Encoding UTF8 doc\20261206_frontend_backlog_changes.md
+Get-Content doc\20261206_frontend_backlog_changes.md -Encoding UTF8 | Select-Object -Last 5
+
+Ich prüfe kurz, dass das Anhängen unter Windows PowerShell kein BOM mitten in die Datei geschrieben hat.
+
+Ran terminal command: $b = [IO.File]::ReadAllBytes("doc\20261206_frontend_backlog_changes.md"); $hits = 0; for ($i=0; $i -lt $b.Length-2; $i++) { if ($b[$i] -eq 0xEF -and $b[$i+1] -eq 0xBB -and $b[$i+2] -eq 0xBF) { $hits++; "BOM at $i" } }; "BOMs: $hits"
+
+Die Datei ist sauber. Jetzt folgen API.md und CHANGELOG.
+
+Edit 
+
+Edit 
+
+Beim zweiten Edit habe ich versehentlich die Folgezeilen entfernt. Die stelle ich sofort wieder her.
+
+Edit 
+
+Edit 
+
+Edit 
+
+Ran terminal command: git --no-pager diff API.md | Select-String '^[+-]' | Select-Object -First 60
+
+Ask User
+Completed with input: {
+  "message": "Punkt 1 (Suche) und 2 (Mitgliedsnummer) sind umgesetzt. Für 3–5 schlage ich dieses Datenmodell vor:\n\n**4 – Beitragsgruppen:** neue Tabelle `fee_groups` (Verein, Name, Betrag, Zeitraum, Mittelzuordnung, Alter von/bis, aktiv). Neues Feld `members.fee_group_id`. Hat ein Mitglied eine Gruppe, gilt deren Betrag. Ohne Gruppe gilt wie bisher der individuelle Betrag. Dazu kommen CRUD-Endpunkte `/api/v1/fee-groups`.\n\n**3 – Zahler (Referenzperson):** neues Feld `members.fee_payer_member_id`. Erlaubt ist nur ein Mitglied desselben Vereins, nicht das Mitglied selbst und keine Ketten (der Zahler hat selbst keinen Zahler). Beim SEPA-Einzug entsteht **eine** Buchung auf den Zahler mit seinem Konto und Mandat. Betrag = eigener Beitrag + Beiträge der verknüpften Mitglieder. Verwendungszweck z. B. „Mitgliedsbeitrag 2027: Max, Erika, Tim Mustermann“ (bei SEPA auf 140 Zeichen gekürzt). Verknüpfte Mitglieder brauchen kein eigenes Konto.\n\n**5 – Zentrale Fälligkeit:** Fälligkeitstag pro Verein (z. B. 01.03.). Neue Tabelle `fee_collections` als Einzugshistorie (Mitglied, Beitragsjahr, Betrag, Datum, Zahler). Fällig ist alles, wofür im Beitragsjahr noch kein Einzug gespeichert ist. Damit sind doppelte Einzüge ausgeschlossen und Nachzüge möglich: Der SEPA-Export bekommt optional eine Auswahl einzelner Mitglieder. Die individuelle Fälligkeit am Mitglied bleibt als Ausnahme erhalten. Nach dem Export wechselt die Lastschriftart von „Erstlastschrift“ auf „Folgelastschrift“.\n\nBitte beantworte die folgenden Detailfragen. Die Vorbelegung ist jeweils mein Vorschlag.",
+  "requestedSchema": {
+    "properties": {
+      "couples": {
+        "type": "string",
+        "title": "Ehepaare (110 €): wie abbilden?",
+        "description": "Wie soll der Partner beim Ehepaar-Beitrag erfasst werden?",
+        "oneOf": [
+          {
+            "const": "payer_link",
+            "title": "Partner A in Gruppe „Ehepaare“ (110 €); Partner B mit A als Zahler verknüpft, ohne eigene Gruppe (0 €)"
+          },
+          {
+            "const": "both_group",
+            "title": "Beide in Gruppe „Ehepaare“, Betrag wird pro Paar nur einmal berechnet"
+          }
+        ],
+        "default": "payer_link"
+      },
+      "seed_groups": {
+        "type": "boolean",
+        "title": "Die 4 Beitragsgruppen aus dem Backlog automatisch für alle Vereine anlegen?",
+        "description": "Schüler 12–16 (20 €), Junioren/Azubis/Studenten 17–25 (30 €), Erwachsene (65 €), Ehepaare (110 €). Bei Nein legt der Anwender sie selbst an.",
+        "default": false
+      },
+      "yearly_only": {
+        "type": "boolean",
+        "title": "Werden alle Beiträge jährlich eingezogen?",
+        "description": "Ja = ein Beitragsjahr pro Einzug (einfacheres Modell). Nein = auch monatlich, vierteljährlich oder halbjährlich unterstützen.",
+        "default": true
+      },
+      "export_marks_collected": {
+        "type": "string",
+        "title": "Wann gilt ein Beitrag als eingezogen?",
+        "oneOf": [
+          {
+            "const": "on_export",
+            "title": "Sofort beim Erzeugen der SEPA-Datei (Export kann storniert werden, z. B. bei Fehlern)"
+          },
+          {
+            "const": "on_confirm",
+            "title": "Erst nach ausdrücklicher Bestätigung im Frontend („Einzug durchgeführt“)"
+          }
+        ],
+        "default": "on_confirm"
+      },
+      "payer_inactive": {
+        "type": "string",
+        "title": "Zahler ist selbst Ehrenmitglied oder ausgetreten – was passiert mit den verknüpften Beiträgen?",
+        "oneOf": [
+          {
+            "const": "still_collect",
+            "title": "Weiter über den Zahler einziehen (nur sein eigener Beitrag entfällt)"
+          },
+          {
+            "const": "skip_and_warn",
+            "title": "Nicht einziehen, in der SEPA-Vorschau als Warnung anzeigen"
+          }
+        ],
+        "default": "still_collect"
+      },
+      "notes": {
+        "type": "string",
+        "title": "Weitere Anmerkungen (optional)"
+      }
+    },
+    "required": []
+  }
+}
+
+Search for `(FROM|INTO|UPDATE|JOIN) members\b|members m\b`
+
+Read 
+Completed with input: {
+  "path": "C:\\Users\\Raimund.Keese\\go\\src\\github.com\\rkeese\\alex-backend\\internal\\sepa\\sepa.go"
+}
+
+Search for `'[a-z_]+:[a-z]+'`
+
+Read , lines 60 to 110
+Completed with input: {
+  "path": "C:\\Users\\Raimund.Keese\\go\\src\\github.com\\rkeese\\alex-backend\\queries\\finance.sql",
+  "view_range": [
+    60,
+    110
+  ]
+}
+
+Ran terminal command: Get-Content migrations\014_bookings_update.sql, migrations\016_bank_booking_import_refactoring.sql, migrations\019_create_finance_statements.sql; Select-String -Path internal\database\models.go -Pattern 'ClubBankAccountID|BookingAccountID' | ForEach-Object { "$($_.LineNumber): $($_.Line.Trim())" }
+
+Create 
+
+Die Migration steht. Bevor ich die Abfragen schreibe, sehe ich mir noch die Antwortstrukturen für Mitglieder und SEPA-Vorschau sowie das Anlegen von Vereinen an.
+
+Search for `type MemberResponse struct|type SEPAMemberResponse struct|func mapMemberDetai...`
+
+Read , lines 1242 to 1345
+Completed with input: {
+  "path": "C:\\Users\\Raimund.Keese\\go\\src\\github.com\\rkeese\\alex-backend\\internal\\api\\members_handler.go",
+  "view_range": [
+    1242,
+    1345
+  ]
+}
+
+Read , lines 680 to 702
+Completed with input: {
+  "path": "C:\\Users\\Raimund.Keese\\go\\src\\github.com\\rkeese\\alex-backend\\internal\\api\\finance_handler.go",
+  "view_range": [
+    680,
+    702
+  ]
+}
+
+Read , lines 84 to 100
+Completed with input: {
+  "path": "C:\\Users\\Raimund.Keese\\go\\src\\github.com\\rkeese\\alex-backend\\internal\\api\\clubs_handler.go",
+  "view_range": [
+    84,
+    100
+  ]
+}
+
+Ran terminal command: $p = 'queries\members.sql'
+$s = [IO.File]::ReadAllText($p)
+$orig = $s
+# CreateMember
+$s = $s.Replace("note, marital_status, title, assigned_club_bank_id`r`n) VALUES (`r`n  `$1, `$2, `$3, `$4, `$5, `$6, `$7, `$8, `$9, `$10, `$11, `$12, `$13, `$14, `$15, `$16, `$17,`r`n  `$18, `$19, `$20, `$21, `$22, `$23, `$24, `$25, `$26, `$27, `$28`r`n)", "note, marital_status, title, assigned_club_bank_id, fee_group_id, fee_payer_member_id`r`n) VALUES (`r`n  `$1, `$2, `$3, `$4, `$5, `$6, `$7, `$8, `$9, `$10, `$11, `$12, `$13, `$14, `$15, `$16, `$17,`r`n  `$18, `$19, `$20, `$21, `$22, `$23, `$24, `$25, `$26, `$27, `$28, `$29, `$30`r`n)")
+# UpdateMember
+$s = $s.Replace("  assigned_club_bank_id = `$29,`r`n  updated_at = NOW()", "  assigned_club_bank_id = `$29,`r`n  fee_group_id = `$30,`r`n  fee_payer_member_id = `$31,`r`n  updated_at = NOW()")
+# Details select columns (both queries)
+$s = $s.Replace("m.archived_at, m.user_id, m.assigned_club_bank_id,`r`n", "m.archived_at, m.user_id, m.assigned_club_bank_id, m.fee_group_id, m.fee_payer_member_id,`r`n    COALESCE(fg.name, '') AS fee_group_name,`r`n    fg.amount AS fee_group_amount,`r`n    COALESCE(p.first_name || ' ' || p.last_name, '') AS fee_payer_name,`r`n")
+$s = $s.Replace(") f ON m.id = f.member_id`r`nWHERE", ") f ON m.id = f.member_id`r`nLEFT JOIN fee_groups fg ON fg.id = m.fee_group_id`r`nLEFT JOIN members p ON p.id = m.fee_payer_member_id`r`nWHERE")
+"changed: $($s -ne $orig)"
+([regex]::Matches($s, 'fee_group_name')).Count; ([regex]::Matches($s, 'LEFT JOIN fee_groups')).Count; ([regex]::Matches($s, 'fee_payer_member_id')).Count
+[IO.File]::WriteAllText($p, $s)
+
+Alle Stellen sind ersetzt. Jetzt das Konto-Update und die neuen Abfragen für Mitglieder:
+
+Edit 
+
+Edit 
+
+Jetzt die neue Abfragedatei für Beitragsgruppen und Vereinseinstellungen:
+
+Create 
+
+Jetzt ersetze ich in `fees.sql` die alte Abfrage für fällige Beiträge durch die neuen Abfragen für Einzug und Einzugshistorie:
+
+Read , lines 25 to 56
+Completed with input: {
+  "path": "C:\\Users\\Raimund.Keese\\go\\src\\github.com\\rkeese\\alex-backend\\queries\\fees.sql",
+  "view_range": [
+    25,
+    56
+  ]
+}
+
+Ran terminal command: $p = 'queries\fees.sql'
+$s = [IO.File]::ReadAllText($p)
+$idx = $s.IndexOf('-- name: GetDueMembershipFees')
+$s = $s.Substring(0, $idx)
+$new = @'
+-- name: ListFeeCandidates :many
+-- Members whose fee for the given year has not been collected yet.
+-- No collection from honorary members, inactive (resigned) members or members who left before the reference date.
+SELECT
+  m.id AS member_id,
+  m.first_name,
+  m.last_name,
+  m.fee_payer_member_id,
+  fg.amount AS group_amount,
+  COALESCE(fg.name, '') AS group_name,
+  f.amount AS fee_amount,
+  COALESCE(f.fee_label, '') AS fee_label,
+  f.maturity_date,
+  f.ends_at
+FROM members m
+LEFT JOIN fee_groups fg ON fg.id = m.fee_group_id
+LEFT JOIN (
+  SELECT DISTINCT ON (member_id) member_id, amount, fee_label, maturity_date, ends_at
+  FROM membership_fees
+  ORDER BY member_id, starts_at DESC
+) f ON f.member_id = m.id
+WHERE m.club_id = sqlc.arg('club_id')
+  AND m.honorary = FALSE
+  AND m.status NOT IN ('honorary', 'inactive')
+  AND (m.member_until IS NULL OR m.member_until >= sqlc.arg('reference_date')::date)
+  AND m.archived_at IS NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM fee_collections fc
+    WHERE fc.member_id = m.id AND fc.fee_year = sqlc.arg('fee_year')::int
+  )
+ORDER BY m.last_name, m.first_name;
+
+-- name: ListSepaPayerAccounts :many
+-- Latest bank account with SEPA mandate per member, the member's payment method and the target club account.
+SELECT
+  m.id AS member_id,
+  m.first_name,
+  m.last_name,
+  b.id AS bank_account_id,
+  b.account_holder,
+  b.iban,
+  b.bic,
+  b.mandate_reference,
+  b.mandate_issued_at,
+  b.next_direct_debit_type,
+  COALESCE(f.payment_method, '') AS payment_method,
+  cba.name AS target_bank_name,
+  cba.iban::text AS target_iban,
+  COALESCE(cba.bic, '')::text AS target_bic,
+  cba.creditor_id::text AS target_creditor_id,
+  cba.account_holder::text AS target_account_holder
+FROM members m
+JOIN (
+  SELECT DISTINCT ON (member_id) *
+  FROM member_bank_accounts
+  WHERE sepa_mandate_available = TRUE
+  ORDER BY member_id, created_at DESC
+) b ON b.member_id = m.id
+LEFT JOIN (
+  SELECT DISTINCT ON (member_id) member_id, payment_method, creditor_account_id
+  FROM membership_fees
+  ORDER BY member_id, starts_at DESC
+) f ON f.member_id = m.id
+JOIN club_bank_accounts cba ON cba.id = COALESCE(f.creditor_account_id, m.assigned_club_bank_id, (SELECT id FROM club_bank_accounts WHERE club_id = m.club_id AND is_default = TRUE LIMIT 1))
+WHERE m.club_id = $1;
+
+-- name: CreateSepaExport :one
+INSERT INTO sepa_exports (club_id, execution_date, fee_year, transaction_count, total_amount)
+VALUES ($1, $2, $3, $4, $5)
+RETURNING *;
+
+-- name: CreateFeeCollection :exec
+INSERT INTO fee_collections (
+  club_id, sepa_export_id, member_id, payer_member_id, payer_bank_account_id,
+  fee_year, amount, sequence_type, collection_date
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, $8, $9
+);
+
+-- name: MarkBankAccountCollected :exec
+-- After the first collection the mandate switches from "first" to "followup".
+UPDATE member_bank_accounts
+SET
+  next_direct_debit_type = CASE WHEN next_direct_debit_type = 'first' THEN 'followup' ELSE next_direct_debit_type END,
+  last_used_at = $2,
+  updated_at = NOW()
+WHERE id = $1;
+
+-- name: ListSepaExports :many
+SELECT * FROM sepa_exports
+WHERE club_id = $1
+ORDER BY created_at DESC;
+
+-- name: GetSepaExport :one
+SELECT * FROM sepa_exports
+WHERE id = $1 AND club_id = $2;
+
+-- name: ResetBankAccountsOfExport :exec
+-- Undo the first -> followup switch for accounts that were debited with "first" in this export.
+UPDATE member_bank_accounts
+SET next_direct_debit_type = 'first', updated_at = NOW()
+WHERE id IN (
+  SELECT payer_bank_account_id FROM fee_collections
+  WHERE sepa_export_id = $1 AND sequence_type = 'first' AND payer_bank_account_id IS NOT NULL
+);
+
+-- name: DeleteSepaExport :exec
+DELETE FROM sepa_exports
+WHERE id = $1 AND club_id = $2;
+
+-- name: ListFeeCollections :many
+SELECT
+  fc.id,
+  fc.sepa_export_id,
+  fc.member_id,
+  m.member_number,
+  m.first_name,
+  m.last_name,
+  fc.payer_member_id,
+  p.first_name AS payer_first_name,
+  p.last_name AS payer_last_name,
+  fc.fee_year,
+  fc.amount,
+  fc.sequence_type,
+  fc.collection_date,
+  fc.created_at
+FROM fee_collections fc
+JOIN members m ON m.id = fc.member_id
+JOIN members p ON p.id = fc.payer_member_id
+WHERE fc.club_id = $1 AND fc.fee_year = $2
+ORDER BY m.last_name, m.first_name;
+
+-- name: GetFeeCollection :one
+SELECT * FROM fee_collections
+WHERE id = $1 AND club_id = $2;
+
+-- name: DeleteFeeCollection :exec
+DELETE FROM fee_collections
+WHERE id = $1 AND club_id = $2;
+
+-- name: ResetBankAccountToFirst :exec
+UPDATE member_bank_accounts
+SET next_direct_debit_type = 'first', updated_at = NOW()
+WHERE id = $1;
+'@
+$s = $s + $new.Replace("`n", "`r`n")
+[IO.File]::WriteAllText($p, $s)
+"ok"
+
+Ich prüfe, ob beim Ersetzen der Zeilenenden doppelte `\r` entstanden sind.
+
+Ran terminal command: $s = [IO.File]::ReadAllText('queries\fees.sql'); "double CR: $($s.Contains("`r`r"))"; if ($s.Contains("`r`r")) { [IO.File]::WriteAllText('queries\fees.sql', $s.Replace("`r`r`n", "`r`n")); "fixed" }
+
+Zeilenenden sind sauber. Jetzt generiere ich isoliert mit sqlc und vergleiche das Ergebnis mit den bestehenden Dateien.
+
+Ran terminal command: $tmp = "c:\Users\Raimund.Keese\.copilot\session-state\3d2c6665-9a68-404d-b368-1d660cdd5a10\files\sqlc-check"
+Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force "$tmp\queries" | Out-Null
+Copy-Item -Recurse -Force migrations "$tmp\migrations"; Copy-Item queries\members.sql,queries\fees.sql,queries\fee_groups.sql "$tmp\queries\"
+@"
+version: "2"
+sql:
+  - schema: "migrations"
+    queries: "queries"
+    engine: "postgresql"
+    gen:
+      go:
+        package: "database"
+        out: "out"
+        sql_package: "pgx/v5"
+        emit_json_tags: true
+        emit_interface: true
+"@ | Set-Content "$tmp\sqlc.yaml"
+Push-Location $tmp; sqlc generate; "sqlc exit: $LASTEXITCODE"; Pop-Location
+Get-ChildItem "$tmp\out" | Select-Object Name
+git --no-pager diff --no-index -- internal\database\models.go "$tmp\out\models.go" | Select-String '^[+-]' | Select-Object -First 80
+Tool execution failed with exit code 1
+
+Ran terminal command: $tmp = "c:\Users\Raimund.Keese\.copilot\session-state\3d2c6665-9a68-404d-b368-1d660cdd5a10\files\sqlc-check"
+git --no-pager diff --no-index --ignore-cr-at-eol -- internal/database/models.go "$tmp/out/models.go" 2>$null | Out-String -Width 250
+Tool execution failed with exit code 1
+
+Ran terminal command: $tmp = "c:\Users\Raimund.Keese\.copilot\session-state\3d2c6665-9a68-404d-b368-1d660cdd5a10\files\sqlc-check"
+$gen = [IO.File]::ReadAllText("$tmp\out\models.go").Replace("`r`n","`n")
+$cur = [IO.File]::ReadAllText("internal\database\models.go")
+$nl = if ($cur.Contains("`r`n")) { "`r`n" } else { "`n" }
+$c = $cur.Replace("`r`n","`n")
+function Get-Struct($text, $name) { [regex]::Match($text, "(?s)type $name struct \{.*?\n\}\n").Value }
+function Insert-Before($text, $anchorType, $block) { $i = $text.IndexOf("type $anchorType struct {"); if ($i -lt 0) { throw "anchor $anchorType missing" }; $text.Insert($i, $block + "`n") }
+$c = Insert-Before $c 'ContactPerson' (Get-Struct $gen 'ClubFeeSetting')
+$c = Insert-Before $c 'FinanceStatement' ((Get-Struct $gen 'FeeCollection') + "`n" + (Get-Struct $gen 'FeeGroup'))
+$c = Insert-Before $c 'User' (Get-Struct $gen 'SepaExport')
+$c = $c.Replace("	AssignedClubBankID pgtype.UUID        ``json:`"assigned_club_bank_id`"``
+}
+
+type MemberBankAccount struct {", "	AssignedClubBankID pgtype.UUID        ``json:`"assigned_club_bank_id`"``
+	FeeGroupID         pgtype.UUID        ``json:`"fee_group_id`"``
+	FeePayerMemberID   pgtype.UUID        ``json:`"fee_payer_member_id`"``
+}
+
+type MemberBankAccount struct {")
+[IO.File]::WriteAllText("internal\database\models.go", $c.Replace("`n", $nl))
+foreach ($f in 'members.sql.go','fees.sql.go','fee_groups.sql.go') { Copy-Item "$tmp\out\$f" "internal\database\$f" -Force }
+git --no-pager diff --ignore-cr-at-eol --stat -- internal/database
+Select-String -Path "$tmp\out\querier.go" -Pattern '^\s+(\w+)\(ctx' | ForEach-Object { $_.Matches[0].Groups[1].Value } | Where-Object { -not (Select-String -Path internal\database\querier.go -Pattern "^\s+$_\(ctx" -Quiet) }
+"--- removed:"
+Select-String -Path internal\database\querier.go -Pattern '^\s+(GetDueMembershipFees)\(' | ForEach-Object { $_.Line }
+
+Jetzt führe ich das `Querier`-Interface zusammen: neue Methoden rein, `GetDueMembershipFees` raus, sortiert wie bei sqlc.
+
+Ran terminal command: $tmp = "c:\Users\Raimund.Keese\.copilot\session-state\3d2c6665-9a68-404d-b368-1d660cdd5a10\files\sqlc-check"
+function Parse-Entries($path) {
+  $lines = [IO.File]::ReadAllText($path).Replace("`r`n","`n").Split("`n")
+  $start = [Array]::IndexOf($lines, 'type Querier interface {'); $entries = [ordered]@{}; $buf = @()
+  for ($i = $start + 1; $lines[$i] -ne '}'; $i++) {
+    $l = $lines[$i]; $buf += $l
+    if ($l -match '^\t(\w+)\(ctx') { $entries[$Matches[1]] = ($buf -join "`n"); $buf = @() }
+  }
+  return @{ lines = $lines; start = $start; entries = $entries }
+}
+$cur = Parse-Entries "internal\database\querier.go"; $gen = Parse-Entries "$tmp\out\querier.go"
+$merged = @{}; foreach ($k in $cur.entries.Keys) { $merged[$k] = $cur.entries[$k] }
+foreach ($k in $gen.entries.Keys) { $merged[$k] = $gen.entries[$k] }
+$merged.Remove('GetDueMembershipFees')
+$body = ($merged.Keys | Sort-Object { $_ } -Culture ([Globalization.CultureInfo]::InvariantCulture) | ForEach-Object { $merged[$_] }) -join "`n"
+$lines = $cur.lines; $end = [Array]::IndexOf($lines, '}', $cur.start)
+$out = (($lines[0..$cur.start] -join "`n") + "`n" + $body + "`n" + ($lines[$end..($lines.Length-1)] -join "`n"))
+$orig = [IO.File]::ReadAllText("internal\database\querier.go"); $nl = if ($orig.Contains("`r`n")) { "`r`n" } else { "`n" }
+[IO.File]::WriteAllText("internal\database\querier.go", $out.Replace("`n", $nl))
+Remove-Item -Recurse -Force $tmp
+git --no-pager diff --ignore-cr-at-eol -- internal/database/querier.go | Select-String '^[+-]\s' | ForEach-Object { $_.Line }
+go build ./internal/database/ ; "db build: $LASTEXITCODE"
+
+Das Package baut. Zwei Kleinigkeiten im Interface prüfe ich noch: die Position eines Kommentars und die Sortierung (sqlc sortiert nach Bytes).
+
+Search for `ResetBankAccount|direct debit sequence|UpdateMemberBankAccount|UpsertClubFeeS...`
+
+Der Kommentar steht richtig, nur die Diff-Darstellung war verschoben. Ich korrigiere noch die Reihenfolge der beiden `Reset…`-Methoden.
+
+Edit 
+
+Search for `type ListFeeCandidatesParams struct|type ListSepaPayerAccountsRow struct|type...`
+
+Create 
+
+Jetzt baue ich die SEPA-Handler auf die neue Logik um. Dafür lese ich den aktuellen Stand des betroffenen Abschnitts.
+
+Search for `^// --- SEPA ---|^// --- PDF ---|^import|^\t"|^\)`
+
+Ich verschiebe den SEPA-Abschnitt in eine eigene Datei `sepa_handler.go` und schreibe ihn dort neu. Zuerst entferne ich ihn aus `finance_handler.go`:
+
+Ran terminal command: $p = 'internal\api\finance_handler.go'
+$lines = [IO.File]::ReadAllLines($p)
+$start = [Array]::IndexOf($lines, '// --- SEPA ---'); $end = [Array]::IndexOf($lines, '// --- PDF ---')
+"removing lines $($start+1)..$end"
+$new = $lines[0..($start-1)] + $lines[$end..($lines.Length-1)]
+$orig = [IO.File]::ReadAllText($p); $nl = if ($orig.Contains("`r`n")) { "`r`n" } else { "`n" }
+[IO.File]::WriteAllText($p, ($new -join $nl) + $nl)
+go build ./internal/api/ 2>&1 | Select-Object -First 15
+Tool execution failed with exit code 1
+
+Wie erwartet. Jetzt schreibe ich die neue `sepa_handler.go` mit Vorschau, Erzeugung, Export-Historie, Einzugshistorie und Fälligkeitseinstellung.
+
+Create 
+
+Jetzt die Hilfsfunktion `isNoRows`, die SEPA-Korrekturen (`followup` → `RCUR`, Längenbegrenzung für Verwendungszweck und Namen) und die Imports in `finance_handler.go`.
+
+Edit 
+
+Edit 
+
+Edit 
+
+Edit 
+
+Jetzt der Handler für die Beitragsgruppen (Punkt 4):
+
+Create 
+
+Ich runde den Betrag noch sauber mit `math.Round` und ergänze verständliche Meldungen für die neuen Datenbank-Constraints.
+
+Edit 
+
+Edit 
+
+Edit 
+
+Edit 
+
+Jetzt die Mitglieder-Seite. Zuerst Request-Felder und Prüfung der Verweise auf Beitragsgruppe und Zahler:
+
+Edit 
+
+Edit 
+
+Edit 
+
+Edit 
+
+Weiter mit den Parametern für Anlegen und Ändern, dem Gruppenbetrag als Standardwert und dem angepassten Konto-Update.
+
+Search for `AssignedClubBankID: assignedBankID,|if !amountNum.Valid|NextDirectDebitType: ...`
+
+Read , lines 430 to 446
+Completed with input: {
+  "path": "C:\\Users\\Raimund.Keese\\go\\src\\github.com\\rkeese\\alex-backend\\internal\\api\\members_handler.go",
+  "view_range": [
+    430,
+    446
+  ]
+}
+
+Read , lines 618 to 630
+Completed with input: {
+  "path": "C:\\Users\\Raimund.Keese\\go\\src\\github.com\\rkeese\\alex-backend\\internal\\api\\members_handler.go",
+  "view_range": [
+    618,
+    630
+  ]
+}
+
+Read , lines 770 to 790
+Completed with input: {
+  "path": "C:\\Users\\Raimund.Keese\\go\\src\\github.com\\rkeese\\alex-backend\\internal\\api\\members_handler.go",
+  "view_range": [
+    770,
+    790
+  ]
+}
+
+Read , lines 845 to 862
+Completed with input: {
+  "path": "C:\\Users\\Raimund.Keese\\go\\src\\github.com\\rkeese\\alex-backend\\internal\\api\\members_handler.go",
+  "view_range": [
+    845,
+    862
+  ]
+}
+
+Edit 
+
+Edit 
+
+Edit 
+
+Edit 
+
+Jetzt die beiden neuen Felder in den Parametern für Anlegen und Ändern (je eine Stelle):
+
+Ran terminal command: $p = 'internal\api\members_handler.go'
+$s = [IO.File]::ReadAllText($p)
+$nl = if ($s.Contains("`r`n")) { "`r`n" } else { "`n" }
+$old = "		AssignedClubBankID: assignedBankID,$nl	}"
+$new = "		AssignedClubBankID: assignedBankID,$nl		FeeGroupID:         feeRefs.GroupID,$nl		FeePayerMemberID:   feeRefs.PayerID,$nl	}"
+"occurrences: $(([regex]::Matches($s, [regex]::Escape($old))).Count)"
+$s = $s.Replace($old, $new)
+[IO.File]::WriteAllText($p, $s)
+
+Jetzt die Antwort: Gruppe, Zahler und die Liste der Mitglieder, für die dieses Mitglied zahlt.
+
+Edit 
+
+Edit 
+
+Search for `mapMemberDetailToResponse\((details|member)\)`
+
+Ran terminal command: $p = 'internal\api\members_handler.go'
+$s = [IO.File]::ReadAllText($p)
+$nl = if ($s.Contains("`r`n")) { "`r`n" } else { "`n" }
+foreach ($v in 'details','member') {
+  $old = "	response := mapMemberDetailToResponse($v)$nl"
+  $new = "	response, err := s.memberResponse(r.Context(), $v)$nl	if err != nil {$nl		writeDBError(w, r, err, `"load fee dependants`")$nl		return$nl	}$nl"
+  $s = $s.Replace($old, $new)
+}
+[IO.File]::WriteAllText($p, $s)
+go build ./... 2>&1 | Select-Object -First 20; "exit: $LASTEXITCODE"
+
+Ran terminal command: $p = 'queries\members.sql'
+$s = [IO.File]::ReadAllText($p)
+$s = $s.Replace("COALESCE(p.first_name || ' ' || p.last_name, '') AS fee_payer_name", "COALESCE(p.first_name || ' ' || p.last_name, '')::text AS fee_payer_name")
+[IO.File]::WriteAllText($p, $s)
+$tmp = "c:\Users\Raimund.Keese\.copilot\session-state\3d2c6665-9a68-404d-b368-1d660cdd5a10\files\sqlc-check"
+New-Item -ItemType Directory -Force "$tmp\queries" | Out-Null
+Copy-Item -Recurse -Force migrations "$tmp\migrations"; Copy-Item queries\members.sql,queries\fees.sql,queries\fee_groups.sql "$tmp\queries\"
+@"
+version: "2"
+sql:
+  - schema: "migrations"
+    queries: "queries"
+    engine: "postgresql"
+    gen:
+      go:
+        package: "database"
+        out: "out"
+        sql_package: "pgx/v5"
+        emit_json_tags: true
+        emit_interface: true
+"@ | Set-Content "$tmp\sqlc.yaml"
+Push-Location $tmp; sqlc generate; "sqlc exit: $LASTEXITCODE"; Pop-Location
+Select-String -Path "$tmp\out\*.go" -Pattern 'interface\{\}' | ForEach-Object { "$($_.Filename):$($_.LineNumber): $($_.Line.Trim())" }
+foreach ($f in 'members.sql.go','fees.sql.go','fee_groups.sql.go') { Copy-Item "$tmp\out\$f" "internal\database\$f" -Force }
+Remove-Item -Recurse -Force $tmp
+
+Edit 
+
+Keine `interface{}`-Felder mehr außer den normalen in `db.go`. Jetzt baue ich neu und ergänze das Anlegen der Standardgruppen bei neuen Vereinen.
+
+Edit 
+
+Read , lines 1 to 12
+Completed with input: {
+  "path": "C:\\Users\\Raimund.Keese\\go\\src\\github.com\\rkeese\\alex-backend\\internal\\api\\clubs_handler.go",
+  "view_range": [
+    1,
+    12
+  ]
+}
+
+Edit 
+
+Ran terminal command: go build ./... 2>&1 | Select-Object -First 20; "build exit: $LASTEXITCODE"; go vet ./internal/api/ ./internal/sepa/ 2>&1 | Select-Object -First 20; "vet exit: $LASTEXITCODE"
+
+Build und vet sind sauber. Ich formatiere die geänderten Go-Dateien mit `gofmt`. Git normalisiert die Zeilenenden (autocrlf), das erzeugt also keinen Diff-Lärm.
+
+Ran terminal command: git config core.autocrlf; $files = 'internal/api/errors.go','internal/api/errors_test.go','internal/api/member_number.go','internal/api/fee_collection.go','internal/api/sepa_handler.go','internal/api/fee_groups_handler.go','internal/api/members_handler.go','internal/api/api.go','internal/api/finance_handler.go','internal/api/clubs_handler.go','internal/sepa/sepa.go','internal/database/models.go','internal/database/querier.go'
+gofmt -w $files; go build ./... ; "build: $LASTEXITCODE"; git --no-pager diff --stat
+
+Jetzt die Tests für die Kernlogik: Fälligkeit, Beitragsgruppe, Zusammenfassung pro Zahler, Verwendungszweck, Nachzug und Eingabeprüfungen.
+
+Create 
+
+Für die SEPA-Korrekturen (Lastschriftart, Längenbegrenzung) ergänze ich einen Test im `sepa`-Paket. Dort schlägt bisher schon ein Test fehl, den sehe ich mir an.
+
+Read 
+Completed with input: {
+  "path": "C:\\Users\\Raimund.Keese\\go\\src\\github.com\\rkeese\\alex-backend\\internal\\sepa\\sepa_test.go"
+}
+
+Der bestehende Fehler ist ein reiner Typfehler im Test (`float64` statt `Decimal`). Den korrigiere ich, weil ich das Paket jetzt mit einem eigenen Test absichere.
+
+Edit 
+
+Edit 
+
+Edit 
+
+Ran terminal command: go vet ./internal/api/ ./internal/sepa/; "vet: $LASTEXITCODE"; go test ./internal/sepa/ 2>&1 | Select-Object -Last 15; go test ./internal/api/ -run 'TestJSONErrorMiddleware|TestTranslateDBError|TestValidateMemberRequest|TestNextMemberNumber|TestSearchTerms|TestHandleHealth|TestRoutes|TestComputeDueCollections|TestCentralDueDate|TestValidateFeeSettingsAndGroups' -v 2>&1 | Select-String -Pattern '^(--- |ok|FAIL|PASS)|Error|expected|actual|_test.go'
+
+Ran terminal command: $p = 'queries\fee_groups.sql'; $s = [IO.File]::ReadAllText($p)
+$s = $s.Replace("SELECT `$1, g.name, g.description", "SELECT sqlc.arg('club_id')::uuid, g.name, g.description")
+[IO.File]::WriteAllText($p, $s)
+$tmp = "c:\Users\Raimund.Keese\.copilot\session-state\3d2c6665-9a68-404d-b368-1d660cdd5a10\files\sqlc-check"
+New-Item -ItemType Directory -Force "$tmp\queries" | Out-Null
+Copy-Item -Recurse -Force migrations "$tmp\migrations"; Copy-Item queries\members.sql,queries\fees.sql,queries\fee_groups.sql "$tmp\queries\"
+@"
+version: "2"
+sql:
+  - schema: "migrations"
+    queries: "queries"
+    engine: "postgresql"
+    gen:
+      go:
+        package: "database"
+        out: "out"
+        sql_package: "pgx/v5"
+        emit_json_tags: true
+        emit_interface: true
+"@ | Set-Content "$tmp\sqlc.yaml"
+Push-Location $tmp; sqlc generate; "sqlc exit: $LASTEXITCODE"; Pop-Location
+Select-String -Path "$tmp\out\fee_groups.sql.go" -Pattern 'func \(q \*Queries\) SeedDefaultFeeGroups' | ForEach-Object { $_.Line }
+Copy-Item "$tmp\out\fee_groups.sql.go" internal\database\fee_groups.sql.go -Force
+Remove-Item -Recurse -Force $tmp
+go build ./... ; "build: $LASTEXITCODE"
+Get-Command pg_ctl,postgres,psql -ErrorAction SilentlyContinue | Select-Object Name, Source
+Get-ChildItem 'C:\Program Files\PostgreSQL' -ErrorAction SilentlyContinue | Select-Object Name
+Get-Service *postgres* -ErrorAction SilentlyContinue | Select-Object Name, Status
+Test-Path 'C:\Program Files\Docker\Docker\Docker Desktop.exe'
+
+Ran terminal command: $bin = 'C:\Program Files\PostgreSQL\16\bin'
+$data = "c:\Users\Raimund.Keese\.copilot\session-state\3d2c6665-9a68-404d-b368-1d660cdd5a10\files\pgtmp"
+Remove-Item -Recurse -Force $data -ErrorAction SilentlyContinue
+& "$bin\initdb.exe" -D $data -U postgres -A trust -E UTF8 --locale=C 2>&1 | Select-Object -Last 2
+& "$bin\pg_ctl.exe" -D $data -o "-p 55432" -l "$data\log.txt" -w start 2>&1 | Select-Object -Last 2
+& "$bin\psql.exe" -h localhost -p 55432 -U postgres -c "CREATE DATABASE alex_test;" 2>&1
+
+Der Start-Befehl hängt vermutlich nur, weil der Postgres-Prozess die Ausgabe offen hält. Ich prüfe in einer zweiten Shell, ob der Server läuft.
+
+Ran terminal command: $bin = 'C:\Program Files\PostgreSQL\16\bin'
+& "$bin\pg_isready.exe" -h localhost -p 55432; & "$bin\psql.exe" -h localhost -p 55432 -U postgres -tAc "SELECT version();" 2>&1
+
+Read Terminal
+Completed with input: {
+  "shellId": "41",
+  "delay": 5
+}
+
+Ran terminal command: & 'C:\Program Files\PostgreSQL\16\bin\psql.exe' -h localhost -p 55432 -U postgres -c "CREATE DATABASE alex_test;" 2>&1; Select-String -Path internal\auth\auth.go -Pattern 'func GenerateToken|type RoleClaim' -Context 0,3 | ForEach-Object { $_.Line; $_.Context.PostContext }
+
+Create 
+
+Ran terminal command: $env:ALEX_TMP_DSN = 'postgres://postgres@localhost:55432/alex_test?sslmode=disable'; go test ./internal/api/ -run TestTmpBacklogFlow -count=1 -v 2>&1 | Select-Object -Last 40
+Tool execution failed with exit code 1
+
+Edit 
+
+Ran terminal command: $env:ALEX_TMP_DSN = 'postgres://postgres@localhost:55432/alex_test?sslmode=disable'; go test ./internal/api/ -run TestTmpBacklogFlow -count=1 -v 2>&1 | Select-Object -Last 40
+
+Edit 
+
+Edit 
+
+Ran terminal command: $env:ALEX_TMP_DSN = 'postgres://postgres@localhost:55432/alex_test?sslmode=disable'
+& 'C:\Program Files\PostgreSQL\16\bin\psql.exe' -h localhost -p 55432 -U postgres -c "DROP DATABASE alex_test;" -c "CREATE DATABASE alex_test;" 2>&1
+go test ./internal/api/ -run 'TestTmpBacklogFlow|TestJSONErrorMiddleware|TestTranslateDBError|TestValidateMemberRequest|TestNextMemberNumber|TestSearchTerms|TestHandleHealth|TestRoutes|TestComputeDueCollections|TestCentralDueDate|TestValidateFeeSettingsAndGroups' -count=1 -v 2>&1 | Select-String -Pattern '^(--- |ok|FAIL|PASS)|Error Trace|Error:|expected|actual'
+go test ./internal/sepa/ -count=1 2>&1 | Select-Object -Last 2
+
+Alles grün, auch nach einer frischen Migration. Ich räume jetzt auf: temporären Test löschen, Test-Cluster stoppen und entfernen.
+
+Ran terminal command: Remove-Item internal\api\zz_tmp_flow_test.go
+$data = "c:\Users\Raimund.Keese\.copilot\session-state\3d2c6665-9a68-404d-b368-1d660cdd5a10\files\pgtmp"
+& 'C:\Program Files\PostgreSQL\16\bin\pg_ctl.exe' -D $data -m fast -w stop 2>&1 | Select-Object -Last 1
+Start-Sleep 2; Remove-Item -Recurse -Force $data; "data removed: $(-not (Test-Path $data))"; Test-Path internal\api\zz_tmp_flow_test.go
+
+List Shell Sessions
+Completed with input: {}
+
+Stop Terminal Session
+Completed with input: {
+  "shellId": "41"
+}
+
+Edit 
+
+Edit 
+
+Edit 
+
+Jetzt hänge ich die Abschnitte zu 4, 3 und 5 an. Ich schreibe dabei explizit UTF-8 ohne BOM.
+
+Edit 
+
+Ran terminal command: $text = @'
+
+---
+
+## 4. Zentrale Beitragsgruppen
+
+Beiträge werden zentral als Beitragsgruppen gepflegt und den Mitgliedern zugeordnet.
+Alle Beiträge sind **jährlich**. Für jeden bestehenden und jeden neu angelegten Verein werden diese Gruppen
+automatisch angelegt (danach frei änderbar):
+
+| Bezeichnung | Betrag | Alter |
+|---|---|---|
+| Schüler/Jugendliche | 20 € | 12–16 |
+| Junioren/Azubis/Studenten | 30 € | 17–25 |
+| Erwachsene | 65 € | ab 26 |
+| Ehepaare | 110 € | – |
+
+### 4.1 Endpunkte
+
+| Methode | URL | Berechtigung | Beschreibung |
+|---|---|---|---|
+| `GET` | `/api/v1/fee-groups` | `members:read` | Alle Gruppen (sortiert nach `sort_order`, Name) |
+| `POST` | `/api/v1/fee-groups` | `finance:write` | Gruppe anlegen → `201` |
+| `PUT` | `/api/v1/fee-groups/{id}` | `finance:write` | Gruppe ändern (alle Felder senden) |
+| `DELETE` | `/api/v1/fee-groups/{id}` | `finance:delete` | Gruppe löschen → `204`; `409 in_use`, wenn noch Mitglieder zugeordnet sind |
+
+```typescript
+export interface FeeGroup {
+  id: string;
+  name: string;              // Pflicht, im Verein eindeutig (sonst 409 duplicate)
+  description: string | null;
+  amount: number;            // Jahresbetrag in €, Pflicht, >= 0
+  assignment: string;        // Mittelzuordnung, Standard '1_ideel'
+  min_age: number | null;    // nur Information / Vorschlag
+  max_age: number | null;
+  is_active: boolean;        // Standard true; inaktive Gruppen nicht mehr zur Auswahl anbieten
+  sort_order: number;        // Standard 0
+}
+```
+
+Request für `POST`/`PUT`: dieselben Felder ohne `id`. Erforderlich sind nur `name` und `amount`.
+
+### 4.2 Frontend
+
+- **Neue Seite „Beitragsgruppen“** (z. B. unter Finanzen/Einstellungen): Liste mit Anlegen, Bearbeiten, Löschen.
+  Eine Gruppe, die noch Mitgliedern zugeordnet ist, kann nicht gelöscht werden. Dann die Meldung anzeigen
+  und als Alternative „Deaktivieren“ (`is_active: false`) anbieten.
+- **Mitgliedsformular, Bereich Beitrag:** Auswahlliste „Beitragsgruppe“ (`fee_group_id`) mit den aktiven Gruppen,
+  Anzeige „Name – Betrag €“. Zusätzlich die Option „Keine Gruppe (individueller Betrag)“ mit Wert `null`.
+  - Ist eine Gruppe gewählt, `fee_amount` ausblenden oder schreibgeschützt mit dem Gruppenbetrag anzeigen.
+    Das Backend übernimmt Betrag und Mittelzuordnung aus der Gruppe.
+  - Ohne Gruppe bleibt das Feld `fee_amount` wie bisher.
+  - **Vorschlag nach Alter (optional, nur im Frontend):** Aus `birth_date` das Alter berechnen und die erste
+    aktive Gruppe mit `min_age <= Alter <= max_age` vorauswählen. Leere Grenzen gelten als offen. Gruppen
+    ohne Altersangaben (z. B. Ehepaare) werden nicht automatisch vorgeschlagen.
+- **Mitgliedsdaten (`GET /members/{id}` u. a.) enthalten neu:** `fee_group_id`, `fee_group_name`, `fee_group_amount`
+  (oder `null`, wenn keine Gruppe gesetzt ist).
+- **Änderungen am Gruppenbetrag** wirken ab dem nächsten Einzug für alle Mitglieder der Gruppe.
+
+---
+
+## 3. Beitragszahler (Referenzperson)
+
+Ein Mitglied kann ein anderes Mitglied als **Beitragszahler** haben (`fee_payer_member_id`). Beim Lastschrifteinzug
+entsteht dann **eine** Buchung auf das Konto und Mandat des Zahlers. Betrag = eigener Beitrag des Zahlers + Beiträge
+aller verknüpften Mitglieder. Der Verwendungszweck enthält die Namen, z. B.
+`Mitgliedsbeitrag 2027: Max Mustermann, Tim Mustermann`. In der SEPA-Datei wird er auf 140 Zeichen gekürzt.
+
+**Regeln (werden vom Backend geprüft, Fehler mit `field: "fee_payer_member_id"`):**
+- Der Zahler muss ein Mitglied desselben Vereins sein, nicht das Mitglied selbst.
+- **Keine Ketten:** Ein Mitglied, das selbst über einen Zahler zahlt, kann nicht als Zahler gewählt werden.
+  Ein Mitglied, das bereits für andere zahlt, kann keinen eigenen Zahler bekommen.
+- Verknüpfte Mitglieder brauchen **kein eigenes Konto und keine Zahlungsart**. Zahlungsart und Mandat des Zahlers gelten.
+- Wird der Zahler gelöscht, ist die Verknüpfung bei den anderen Mitgliedern automatisch aufgehoben.
+
+**Ehepaare:** Partner A bekommt die Gruppe „Ehepaare“ (110 €). Partner B wird mit A als Zahler verknüpft und
+bekommt **keine** Beitragsgruppe und keinen eigenen Betrag (0 €). Familien werden genauso abgebildet: Kinder bekommen
+ihre Gruppe (z. B. Schüler) und den Elternteil als Zahler.
+
+### 3.1 Mitgliedsdaten
+
+Neu in der Antwort von `GET /members/{id}`, `POST /members` und `PUT /members/{id}`:
+
+```typescript
+export interface MemberFeeExtension {
+  fee_group_id: string;         // "" = keine Gruppe
+  fee_group_name: string;
+  fee_group_amount: number | null;
+  fee_payer_member_id: string;  // "" = zahlt selbst
+  fee_payer_name: string;       // "Vorname Nachname" des Zahlers
+  fee_dependants: {             // Mitglieder, deren Beiträge dieses Mitglied zahlt
+    id: string; member_number: string; first_name: string; last_name: string;
+  }[];
+}
+```
+
+`GET /members` (Liste) enthält die Felder `fee_group_id` und `fee_payer_member_id` als Objekt
+`{ "Bytes": ..., "Valid": bool }` (Rohformat wie bei den übrigen ID-Feldern dieser Liste).
+
+### 3.2 Frontend
+
+- **Mitgliedsformular, Bereich Beitrag:** Auswahlfeld „Beitrag zahlt“ mit den Optionen „selbst“ (`null`) oder ein
+  anderes Mitglied. Für die Auswahl eignet sich eine Suche über `GET /members?q=…` (Punkt 1).
+  Mitglieder, die selbst einen Zahler haben, sollten nicht angeboten werden.
+- Ist ein Zahler gewählt: Bankverbindung, SEPA-Mandat und Zahlungsart ausblenden oder als „über Zahler“ kennzeichnen.
+- Bei einem Zahler die Liste `fee_dependants` anzeigen („Zahlt auch für: Erika Mustermann, Tim Mustermann“),
+  am besten mit Link auf das jeweilige Mitglied. Solange diese Liste nicht leer ist, das Feld „Beitrag zahlt“
+  für dieses Mitglied sperren.
+
+---
+
+## 5. Zentrale Fälligkeit, Einzugshistorie und Nachzüge
+
+### 5.1 Fälligkeit pro Verein
+
+Die Fälligkeit (Tag und Monat) wird einmal pro Verein eingestellt und gilt jedes Jahr für alle Mitglieder.
+
+| Methode | URL | Berechtigung | Body / Antwort |
+|---|---|---|---|
+| `GET` | `/api/v1/finance/fee-settings` | `finance:read` | `{ "due_month": 3, "due_day": 1 }` bzw. beide `null`, wenn nicht eingestellt |
+| `PUT` | `/api/v1/finance/fee-settings` | `finance:write` | `{ "due_month": 3, "due_day": 1 }` → gespeicherte Werte |
+| `DELETE` | `/api/v1/finance/fee-settings` | `finance:write` | Einstellung entfernen → `204` |
+
+`due_day` darf höchstens so groß sein wie die Tage des Monats. Der 29.02. ist erlaubt und gilt in anderen Jahren als 28.02.
+
+**Welche Fälligkeit gilt für ein Mitglied?**
+1. Liegt die individuelle Fälligkeit am Mitglied (`fee_maturity`) **im Beitragsjahr**, gilt sie. Das ist die Ausnahme,
+   z. B. ein späterer Einzug für ein bestimmtes Mitglied.
+2. Sonst gilt die zentrale Fälligkeit des Vereins.
+3. Ohne zentrale Einstellung gilt wie bisher `fee_maturity`.
+
+**Frontend:**
+- Einstellung „Fälligkeit der Mitgliedsbeiträge“ (Tag + Monat), z. B. auf der Seite Beitragsgruppen.
+- Im Mitgliedsformular `fee_maturity` als optionale **abweichende** Fälligkeit beschriften
+  („leer lassen = zentrale Fälligkeit“).
+
+### 5.2 Einzugshistorie – kein doppelter Einzug
+
+Beim Erzeugen der SEPA-Datei speichert das Backend für jedes Mitglied den Einzug für das **Beitragsjahr**.
+Ein bereits eingezogener Beitrag ist danach nicht mehr fällig. Ein zweiter Export für dasselbe Jahr enthält
+diese Mitglieder nicht mehr.
+Zusätzlich wird das Mandat des Zahlers von Erstlastschrift (`first` → `FRST`) auf Folgelastschrift
+(`followup` → `RCUR`) umgestellt. Das bleibt beim normalen Speichern des Mitglieds erhalten und wird nur bei
+neuer IBAN oder neuer Mandatsreferenz wieder auf `first` zurückgesetzt.
+
+### 5.3 SEPA-Vorschau `GET /api/v1/finance/sepa-members` (erweitert)
+
+Query-Parameter:
+
+| Parameter | Pflicht | Beschreibung |
+|---|---|---|
+| `execution_date` | ja | Ausführungsdatum `YYYY-MM-DD` |
+| `fee_year` | nein | Beitragsjahr, Standard = Jahr des Ausführungsdatums (z. B. für einen Nachzug des Vorjahres im Januar) |
+| `member_ids` | nein | Kommagetrennte Mitglieds-IDs → nur diese Mitglieder (Nachzug). Ist ein Zahler ausgewählt, sind alle von ihm bezahlten Mitglieder enthalten. |
+
+Antwort: **ein Eintrag pro Buchung (= pro Zahler)**. Neue Felder sind markiert:
+
+```typescript
+export interface SepaPreviewEntry {
+  member_id: string;           // Zahler
+  first_name: string;
+  last_name: string;
+  amount: number;              // Gesamtbetrag der Buchung
+  fee_label: string;           // jetzt = remittance_info
+  remittance_info: string;     // NEU: Verwendungszweck
+  fee_year: number;            // NEU
+  included_members: {          // NEU: enthaltene Beiträge (Zahler zuerst)
+    member_id: string; first_name: string; last_name: string; amount: number;
+  }[];
+  member_iban: string;
+  member_bic?: string;
+  mandate_reference: string;
+  mandate_issued_at: string;
+  sequence_type: string;       // 'first' | 'followup' | 'last' (bisher immer 'first')
+  target_account_holder: string;
+  target_iban: string;
+  target_bank_name: string;
+}
+```
+
+### 5.4 SEPA-Datei erzeugen `POST /api/v1/finance/sepa-xml` (erweitert)
+
+```json
+{ "execution_date": "2027-03-15", "fee_year": 2027, "member_ids": ["…"] }
+```
+
+`fee_year` und `member_ids` sind optional (Bedeutung wie bei der Vorschau). Die Antwort ist wie bisher die ZIP-Datei.
+Neu ist der Header `X-Sepa-Export-Id` mit der ID des gespeicherten Exports (für ein mögliches Storno).
+
+> **Wichtig:** Mit dem Erzeugen der Datei gelten die Beiträge als eingezogen. Vor dem Download im Frontend
+> eine Bestätigung anzeigen, z. B. „Die enthaltenen Beiträge werden als eingezogen markiert.“
+
+### 5.5 Export-Historie und Storno
+
+| Methode | URL | Berechtigung | Beschreibung |
+|---|---|---|---|
+| `GET` | `/api/v1/finance/sepa-exports` | `finance:read` | Liste der Exporte (neueste zuerst) |
+| `DELETE` | `/api/v1/finance/sepa-exports/{id}` | `finance:delete` | Export stornieren: Alle enthaltenen Beiträge gelten wieder als offen, Mandate werden auf `first` zurückgesetzt, wenn sie mit `first` eingezogen wurden. `204` |
+
+```typescript
+export interface SepaExport {
+  id: string;
+  execution_date: string;  // YYYY-MM-DD
+  fee_year: number;
+  transaction_count: number;
+  total_amount: number;
+  created_at: string;
+}
+```
+
+Anwendungsfall: Die Datei wurde von der Bank abgelehnt oder nicht eingereicht → Export stornieren und neu erzeugen.
+
+### 5.6 Einzüge pro Mitglied und Nachzug einzelner Beiträge
+
+| Methode | URL | Berechtigung | Beschreibung |
+|---|---|---|---|
+| `GET` | `/api/v1/finance/fee-collections?fee_year=2027` | `finance:read` | Alle eingezogenen Beiträge eines Jahres (Standard: aktuelles Jahr) |
+| `DELETE` | `/api/v1/finance/fee-collections/{id}` | `finance:delete` | Einzelnen Einzug zurücknehmen (z. B. Rücklastschrift) → Beitrag ist wieder offen. `204` |
+
+```typescript
+export interface FeeCollection {
+  id: string;
+  sepa_export_id: string;
+  member_id: string;
+  member_number: string;
+  first_name: string;
+  last_name: string;
+  payer_member_id: string;
+  payer_name: string;
+  fee_year: number;
+  amount: number;
+  sequence_type: string;
+  collection_date: string;
+}
+```
+
+**Ablauf „Beitrag nachträglich einziehen“** (z. B. nach Kontowechsel):
+1. Falls der Beitrag bereits als eingezogen gespeichert ist (Rücklastschrift): in der Liste „Einzüge“ den Eintrag
+   zurücknehmen (`DELETE /fee-collections/{id}`).
+2. Kontodaten im Mitglied korrigieren. Bei neuer IBAN wird das Mandat automatisch wieder Erstlastschrift.
+3. Auf der SEPA-Seite das Mitglied auswählen und mit Ausführungsdatum erzeugen:
+   Vorschau `GET /sepa-members?execution_date=…&member_ids=<id>`, dann `POST /sepa-xml` mit `member_ids`.
+
+**Vorschlag für die SEPA-Seite im Frontend:**
+- Ausführungsdatum (Standard: zentrale Fälligkeit des laufenden Jahres) und optional Beitragsjahr.
+- Tabelle der Buchungen aus der Vorschau. Pro Zeile aufklappbar `included_members`, Spalte „Verwendungszweck“.
+  Optional Checkboxen zur Auswahl, dann mit `member_ids` (IDs der Zahler) erzeugen.
+- Bereich „Bisherige Exporte“ mit Storno-Schaltfläche und Bereich „Eingezogene Beiträge (Jahr)“ mit
+  „Zurücknehmen“ pro Eintrag.
+'@
+$p = 'doc\20261206_frontend_backlog_changes.md'
+$enc = New-Object System.Text.UTF8Encoding($false)
+$existing = [IO.File]::ReadAllText($p, $enc)
+$nl = if ($existing.Contains("`r`n")) { "`r`n" } else { "`n" }
+[IO.File]::AppendAllText($p, $text.Replace("`r`n","`n").Replace("`n", $nl), $enc)
+"lines: $((Get-Content $p -Encoding UTF8).Count)"
+
+Eine Aussage im Dokument muss ich prüfen: das JSON-Format der ID-Felder in der Mitgliederliste. `pgtype.UUID` serialisiert sich selbst. Ich teste das schnell.
+
+Ran terminal command: $tmp = "internal\api\zz_tmp_json_test.go"
+@'
+package api
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+func TestTmpUUIDJSON(t *testing.T) {
+	b1, _ := json.Marshal(uuidToPgtype(uuid.MustParse("11111111-2222-3333-4444-555555555555")))
+	b2, _ := json.Marshal(pgtype.UUID{})
+	t.Logf("valid=%s invalid=%s", b1, b2)
+}
+'@ | Set-Content -Encoding ascii $tmp
+go test ./internal/api/ -run TestTmpUUIDJSON -v -count=1 2>&1 | Select-String 'valid='
+Remove-Item $tmp
+Select-String -Path doc\20261206_frontend_backlog_changes.md -Pattern 'Schüler/Jugendliche \| 20' -Encoding UTF8 | ForEach-Object { $_.Line }
+
+Wie vermutet: Die Liste liefert normale UUID-Strings bzw. `null`. Ich korrigiere den Satz im Dokument.
+
+Edit 
+
+Read , lines 940 to 1010
+Completed with input: {
+  "path": "C:\\Users\\Raimund.Keese\\go\\src\\github.com\\rkeese\\alex-backend\\API.md",
+  "view_range": [
+    940,
+    1010
+  ]
+}
+
+Jetzt aktualisiere ich die SEPA-Abschnitte in API.md und ergänze die neuen Endpunkte.
+
+Ran terminal command: $p = 'API.md'
+$enc = New-Object System.Text.UTF8Encoding($false)
+$s = [IO.File]::ReadAllText($p, $enc)
+$nl = if ($s.Contains("`r`n")) { "`r`n" } else { "`n" }
+$s = $s.Replace("`r`n", "`n")
+$start = $s.IndexOf("### Get SEPA Due Members")
+$end = $s.IndexOf("### Generate Donation Receipt PDF")
+if ($start -lt 0 -or $end -lt 0) { throw "anchors missing" }
+$new = @'
+### Get SEPA Due Members
+*   **URL:** `/api/v1/finance/sepa-members`
+*   **Method:** `GET`
+*   **Headers:**
+    *   `Authorization: Bearer <token>`
+    *   `X-Club-ID: <club_id>`
+*   **Query Parameters:**
+    *   `execution_date`: (Required) YYYY-MM-DD
+    *   `fee_year`: (Optional) Fee year, default: year of `execution_date`.
+    *   `member_ids`: (Optional) Comma-separated member IDs; only fees of these members (or of members whose payer is listed) are included.
+*   **Due rules:**
+    *   One entry per direct debit = per payer. A member with `fee_payer_member_id` is collected via the payer's account and mandate; the amounts are summed up.
+    *   Amount: fee group amount if `fee_group_id` is set, otherwise the latest individual fee. Members with amount 0 are skipped.
+    *   Due date: individual `fee_maturity` if it lies in the fee year, otherwise the club-wide due date (`/finance/fee-settings`), otherwise `fee_maturity`.
+    *   Fees already collected for the fee year (`fee_collections`) are not due again.
+    *   Honorary members (`honorary = true` or `status = "honorary"`), inactive members (`status = "inactive"`), members whose `member_until` is before the execution date and archived members are excluded (their own fee only; fees of members they pay for are still collected).
+    *   The payer needs a bank account with SEPA mandate and payment method `sepa` (or no fee record).
+*   **Response:** `200 OK` – JSON array (`[]` if nothing is due)
+    ```json
+    [
+        {
+            "member_id": "uuid-of-payer",
+            "first_name": "Max",
+            "last_name": "Mustermann",
+            "amount": 130.00,
+            "fee_label": "Mitgliedsbeitrag 2027: Max Mustermann, Tim Mustermann",
+            "remittance_info": "Mitgliedsbeitrag 2027: Max Mustermann, Tim Mustermann",
+            "fee_year": 2027,
+            "included_members": [
+                { "member_id": "uuid", "first_name": "Max", "last_name": "Mustermann", "amount": 110.00 },
+                { "member_id": "uuid", "first_name": "Tim", "last_name": "Mustermann", "amount": 20.00 }
+            ],
+            "member_iban": "DE...",
+            "member_bic": "GEN...",
+            "mandate_reference": "MREF-001",
+            "mandate_issued_at": "2022-01-01",
+            "sequence_type": "first",
+            "target_account_holder": "Club Name",
+            "target_iban": "DE...",
+            "target_bank_name": "Sparkasse"
+        }
+    ]
+    ```
+
+### Generate SEPA XML / ZIP
+*   **URL:** `/api/v1/finance/sepa-xml` OR `/api/v1/clubs/{club_id}/finance/sepa-xml`
+*   **Method:** `POST`
+*   **Headers:**
+    *   `Authorization: Bearer <token>`
+    *   `X-Club-ID: <club_id>`
+*   **Request Body:**
+    ```json
+    {
+        "execution_date": "2027-03-15",
+        "fee_year": 2027,
+        "member_ids": ["uuid"]
+    }
+    ```
+    `fee_year` and `member_ids` are optional (same meaning as for the preview).
+*   **Response:**
+    *   **Content-Type:** `application/zip` (Multi-file batch)
+    *   **Content-Disposition:** `attachment; filename=sepa_files.zip`
+    *   **Header:** `X-Sepa-Export-Id: <uuid>` – ID of the recorded export.
+    *   **Description:** Returns a ZIP archive containing individual XML files for each Club Bank Account involved (grouped by Target Creditor and sequence type). The included fees are recorded as collected for the fee year (`fee_collections`) and the payer's mandate switches from `first` (FRST) to `followup` (RCUR). Remittance information is limited to 140 characters.
+*   **Error Responses:**
+    *   `400 Bad Request` (`validation_error`): Mandate data missing; `details` lists `{ "field", "message" }` per affected payer.
+    *   `404 Not Found` (`not_found`): No fees due for the execution date.
+
+### List SEPA Exports
+*   **URL:** `/api/v1/finance/sepa-exports`
+*   **Method:** `GET` (`finance:read`)
+*   **Response:** `[{ "id", "execution_date", "fee_year", "transaction_count", "total_amount", "created_at" }]` (newest first)
+
+### Cancel SEPA Export
+*   **URL:** `/api/v1/finance/sepa-exports/{id}`
+*   **Method:** `DELETE` (`finance:delete`)
+*   **Description:** Deletes the export and its collection records, so the fees are due again. Mandates debited with `first` in this export are reset to `first`.
+*   **Response:** `204 No Content`; `404` if not found.
+
+### List Fee Collections
+*   **URL:** `/api/v1/finance/fee-collections?fee_year=2027`
+*   **Method:** `GET` (`finance:read`)
+*   **Query Parameters:** `fee_year` (optional, default: current year)
+*   **Response:** `[{ "id", "sepa_export_id", "member_id", "member_number", "first_name", "last_name", "payer_member_id", "payer_name", "fee_year", "amount", "sequence_type", "collection_date" }]`
+
+### Revert Fee Collection
+*   **URL:** `/api/v1/finance/fee-collections/{id}`
+*   **Method:** `DELETE` (`finance:delete`)
+*   **Description:** Marks a single fee as not collected (e.g. returned direct debit) so it can be collected again individually (`member_ids`).
+*   **Response:** `204 No Content`; `404` if not found.
+
+### Get / Update / Delete Fee Settings (central due date)
+*   **URL:** `/api/v1/finance/fee-settings`
+*   **Methods:** `GET` (`finance:read`), `PUT` (`finance:write`), `DELETE` (`finance:write`)
+*   **Body (PUT) / Response:** `{ "due_month": 3, "due_day": 1 }` (GET returns `null` values if not configured). `due_day` must exist in the month (29.02. allowed, used as 28.02. in non-leap years).
+
+## Fee Groups
+
+All fees are yearly. New clubs get four default groups (Schüler/Jugendliche 20 €, Junioren/Azubis/Studenten 30 €, Erwachsene 65 €, Ehepaare 110 €).
+
+### List Fee Groups
+*   **URL:** `/api/v1/fee-groups`
+*   **Method:** `GET` (`members:read`)
+*   **Response:** `[{ "id", "name", "description", "amount", "assignment", "min_age", "max_age", "is_active", "sort_order" }]`
+
+### Create / Update Fee Group
+*   **URL:** `/api/v1/fee-groups` (`POST`, `finance:write`, response `201`) / `/api/v1/fee-groups/{id}` (`PUT`, `finance:write`)
+*   **Request Body:**
+    ```json
+    {
+        "name": "Erwachsene",
+        "description": "optional",
+        "amount": 65.00,
+        "assignment": "1_ideel",
+        "min_age": 26,
+        "max_age": null,
+        "is_active": true,
+        "sort_order": 30
+    }
+    ```
+    Required: `name` (unique per club, else `409 duplicate`), `amount` (≥ 0). Defaults: `assignment` = `1_ideel`, `is_active` = `true`, `sort_order` = `0`.
+
+### Delete Fee Group
+*   **URL:** `/api/v1/fee-groups/{id}`
+*   **Method:** `DELETE` (`finance:delete`)
+*   **Response:** `204 No Content`; `409 in_use` if members are still assigned.
+
+'@
+$s = $s.Substring(0, $start) + $new.Replace("`r`n", "`n") + $s.Substring($end)
+# Member request/response fields
+$s = $s.Replace("        `"assigned_club_bank_id`": `"uuid-of-club-bank-account`", // Optional: Default Club Bank Account for this member (Member Level)`n", "        `"assigned_club_bank_id`": `"uuid-of-club-bank-account`", // Optional: Default Club Bank Account for this member (Member Level)`n        `"fee_group_id`": `"uuid-of-fee-group`", // Optional: amount and assignment are taken from the group`n        `"fee_payer_member_id`": `"uuid-of-member`", // Optional: fees are collected via this member (no chains, same club)`n")
+$s = $s.Replace("        `"fee_assignment`": `"1_ideel`"`n    }", "        `"fee_assignment`": `"1_ideel`",`n        `"fee_group_id`": `"uuid`",`n        `"fee_group_name`": `"Erwachsene`",`n        `"fee_group_amount`": 65.00,`n        `"fee_payer_member_id`": `"`",`n        `"fee_payer_name`": `"`",`n        `"fee_dependants`": [ { `"id`": `"uuid`", `"member_number`": `"26-021-0042`", `"first_name`": `"Erika`", `"last_name`": `"Mustermann`" } ]`n    }")
+[IO.File]::WriteAllText($p, $s.Replace("`n", $nl), $enc)
+Select-String -Path API.md -Pattern 'fee_payer_member_id|fee_dependants' -Encoding UTF8 | Measure-Object | Select-Object Count
+
+Beide Ersetzungen bei den Mitgliedsfeldern sind angekommen. Jetzt folgt der CHANGELOG.
+
+Edit 
+
+Read , lines 1 to 45
+Completed with input: {
+  "path": "C:\\Users\\Raimund.Keese\\go\\src\\github.com\\rkeese\\alex-backend\\CHANGELOG.md",
+  "view_range": [
+    1,
+    45
+  ]
+}
+
+Ich führe die beiden „Fixed“-Abschnitte zusammen und passe den Hinweis zu #6 an, denn die dort genannte Abfrage ist inzwischen ersetzt.
+
+Edit 
+
+Edit 
+
+Zum Abschluss lasse ich die Änderungen unabhängig auf Fehler prüfen, weil der Umfang groß ist und den SEPA-Einzug betrifft. Parallel laufen Build und alle gezielten Tests noch einmal.
+
+Ran terminal command: go build ./... ; "build: $LASTEXITCODE"; go vet ./internal/api/ ./internal/sepa/ ./internal/database/ 2>&1 | Select-String -NotMatch 'clubs_test|^#|NativeCommand|CategoryInfo|FullyQualified|In Zeile|^\+|^\s*$'; go test ./internal/sepa/ ./internal/pdf/ ./internal/config/ -count=1 2>&1 | Select-Object -Last 4; go test ./internal/api/ -count=1 -run 'TestJSONErrorMiddleware|TestTranslateDBError|TestValidateMemberRequest|TestNextMemberNumber|TestSearchTerms|TestHandleHealth|TestRoutes|TestComputeDueCollections|TestCentralDueDate|TestValidateFeeSettingsAndGroups' 2>&1 | Select-Object -Last 2
+
+Delegated task
+
+Build, vet und alle Tests sind grün. Ich warte noch auf das Ergebnis der unabhängigen Code-Prüfung.
+
+Read agent `Review backlog fee changes`
+Completed with input: {
+  "agent_id": "25d2d0a9-0203-4b19-859f-f9574a1ae076",
+  "wait": true,
+  "timeout": 180
+}
+
+Search for `-- name: GetClubBankAccount`
+
+Search for `func \(q \*Queries\) GetClubBankAccount|type GetClubBankAccountParams`
+
+Die Abfrage `GetClubBankAccountByID` mit Vereinsprüfung gibt es schon. Jetzt passe ich Migration und Abfragen an:
+
+Edit 
+
+Edit 
+
+Edit 
+
+Edit 
+
+Jetzt prüfe ich im Mitglieder-Handler, dass `assigned_club_bank_id` und `creditor_account_id` zum eigenen Verein gehören:
+
+Edit 
+
+Edit 
+
+Ich generiere den Abfragecode neu. Danach prüfe ich die drei Korrekturen wieder gegen einen temporären PostgreSQL-Cluster.
+
+Ran terminal command: $tmp = "c:\Users\Raimund.Keese\.copilot\session-state\3d2c6665-9a68-404d-b368-1d660cdd5a10\files\sqlc-check"
+New-Item -ItemType Directory -Force "$tmp\queries" | Out-Null
+Copy-Item -Recurse -Force migrations "$tmp\migrations"; Copy-Item queries\members.sql,queries\fees.sql,queries\fee_groups.sql "$tmp\queries\"
+@"
+version: "2"
+sql:
+  - schema: "migrations"
+    queries: "queries"
+    engine: "postgresql"
+    gen:
+      go:
+        package: "database"
+        out: "out"
+        sql_package: "pgx/v5"
+        emit_json_tags: true
+        emit_interface: true
+"@ | Set-Content "$tmp\sqlc.yaml"
+Push-Location $tmp; sqlc generate; "sqlc exit: $LASTEXITCODE"; Pop-Location
+foreach ($f in 'members.sql.go','fees.sql.go','fee_groups.sql.go') { Copy-Item "$tmp\out\$f" "internal\database\$f" -Force }
+$g = [regex]::Match([IO.File]::ReadAllText("$tmp\out\models.go"), '(?s)type FeeCollection struct \{.*?\n\}').Value
+$c = [regex]::Match([IO.File]::ReadAllText("internal\database\models.go").Replace("`r`n","`n"), '(?s)type FeeCollection struct \{.*?\n\}').Value
+"FeeCollection model unchanged: $(($g -replace '\s+',' ') -eq ($c -replace '\s+',' '))"
+Remove-Item -Recurse -Force $tmp
+gofmt -l internal/database/fees.sql.go internal/api/members_handler.go
+go build ./... ; "build: $LASTEXITCODE"
+
+Ran terminal command: $bin = 'C:\Program Files\PostgreSQL\16\bin'
+$data = "c:\Users\Raimund.Keese\.copilot\session-state\3d2c6665-9a68-404d-b368-1d660cdd5a10\files\pgtmp"
+Remove-Item -Recurse -Force $data -ErrorAction SilentlyContinue
+& "$bin\initdb.exe" -D $data -U postgres -A trust -E UTF8 --locale=C *> $null
+Start-Process -FilePath "$bin\pg_ctl.exe" -ArgumentList @('-D', "`"$data`"", '-o', '"-p 55432"', '-l', "`"$data\log.txt`"", 'start') -WindowStyle Hidden
+Start-Sleep 5; & "$bin\pg_isready.exe" -h localhost -p 55432
+& "$bin\psql.exe" -h localhost -p 55432 -U postgres -c "CREATE DATABASE alex_test;" 2>&1
+
+Create 
+
+In `handleListFeeCollections` bliebe der Zahlername nach dem Löschen ein einzelnes Leerzeichen. Das bereinige ich, dann starte ich den Test.
+
+Edit 
+
+Ran terminal command: $env:ALEX_TMP_DSN = 'postgres://postgres@localhost:55432/alex_test?sslmode=disable'; go test ./internal/api/ -run TestTmpReviewFixes -count=1 -v 2>&1 | Select-String -Pattern '^(--- |ok|FAIL|PASS)|Error Trace|Error:|expected|actual|Messages|_test.go:\d+' | Select-Object -First 30
+Tool execution failed with exit code 1
+
+Ran terminal command: $env:ALEX_TMP_DSN = 'postgres://postgres@localhost:55432/alex_test?sslmode=disable'; & 'C:\Program Files\PostgreSQL\16\bin\psql.exe' -h localhost -p 55432 -U postgres -c "DROP DATABASE alex_test;" -c "CREATE DATABASE alex_test;" *> $null; go test ./internal/api/ -run TestTmpReviewFixes -count=1 -v 2>&1 | Select-String -Pattern 'extra elements|listA|listB|\[\]string|"' | Select-Object -First 15
+Tool execution failed with exit code 1
+
+Das liegt am Test selbst: Ich habe keine zentrale Fälligkeit gesetzt, und ohne individuelle Fälligkeit ist dann nichts fällig. Genau so ist das vorgesehen. Ich ergänze die Einstellung im Test.
+
+Edit 
+
+Ran terminal command: $env:ALEX_TMP_DSN = 'postgres://postgres@localhost:55432/alex_test?sslmode=disable'; & 'C:\Program Files\PostgreSQL\16\bin\psql.exe' -h localhost -p 55432 -U postgres -c "DROP DATABASE alex_test;" -c "CREATE DATABASE alex_test;" *> $null; go test ./internal/api/ -run TestTmpReviewFixes -count=1 -v 2>&1 | Select-String -Pattern '^(--- |ok|FAIL|PASS)|Error Trace|Error:|expected|actual|Messages|extra elements|\(string\)' | Select-Object -First 30
+
+Alle drei Korrekturen sind gegen echtes PostgreSQL bestätigt. Ich räume auf und ergänze die Dokumentation um die beiden neuen Regeln.
+
+Ran terminal command: Remove-Item internal\api\zz_tmp_review_test.go
+$data = "c:\Users\Raimund.Keese\.copilot\session-state\3d2c6665-9a68-404d-b368-1d660cdd5a10\files\pgtmp"
+& 'C:\Program Files\PostgreSQL\16\bin\pg_ctl.exe' -D $data -m fast -w stop 2>&1 | Select-Object -Last 1
+Start-Sleep 2; Remove-Item -Recurse -Force $data; "cleaned: $(-not (Test-Path $data)) / test removed: $(-not (Test-Path internal\api\zz_tmp_review_test.go))"
+Get-ChildItem "c:\Users\Raimund.Keese\.copilot\session-state\3d2c6665-9a68-404d-b368-1d660cdd5a10\files" | Select-Object Name
+
+Edit 
+
+Edit 
+
+Edit 
+
+Edit 
+
+Ran terminal command: go build ./... ; "build: $LASTEXITCODE"; go vet ./internal/api/ ./internal/sepa/ ; "vet: $LASTEXITCODE"; go test ./internal/sepa/ -count=1 2>&1 | Select-Object -Last 1; go test ./internal/api/ -count=1 -run 'TestJSONErrorMiddleware|TestTranslateDBError|TestValidateMemberRequest|TestNextMemberNumber|TestSearchTerms|TestHandleHealth|TestRoutes|TestComputeDueCollections|TestCentralDueDate|TestValidateFeeSettingsAndGroups' 2>&1 | Select-Object -Last 1; git --no-pager status --short
+
+Added artifact "Frontend-Leitfaden Backlog-Änderungen"
+Completed with input: {
+  "items": [
+    {
+      "type": "file",
+      "label": "Frontend-Leitfaden Backlog-Änderungen",
+      "uri": "file:///C:/Users/Raimund.Keese/go/src/github.com/rkeese/alex-backend/doc/20261206_frontend_backlog_changes.md",
+      "isArtifact": true
+    }
+  ]
+}
+
+Alle sieben Backlog-Punkte sind jetzt im Backend umgesetzt, und die Frontend-Datei `20261206_frontend_backlog_changes.md` beschreibt alle Punkte. Build, vet und Tests sind grün. Den kompletten Ablauf habe ich mit allen 22 Migrationen gegen einen temporären PostgreSQL-16-Cluster getestet und diesen danach wieder entfernt. Deine eigene Datenbank war nicht beteiligt.
+
+### Neu umgesetzt
+- **1 – Suche:** `GET /members?q=max muster` sucht in Name, Mitgliedsnummer, Adresse, E-Mail und Telefon. Alle eingegebenen Begriffe müssen vorkommen.
+- **2 – Mitgliedsnummer:** Bleibt die Nummer beim Anlegen leer, vergibt das Backend die nächste: `26-021-0042` → `26-021-0043`. Auch bei gleichzeitigem Anlegen entstehen keine doppelten Nummern. `GET /members/next-number` liefert einen Vorschlag fürs Formular.
+- **4 – Beitragsgruppen:** Verwaltung unter `/fee-groups`. Die vier Gruppen aus dem Backlog werden für jeden bestehenden und neuen Verein angelegt. Hat ein Mitglied eine Gruppe, kommt der Betrag aus der Gruppe.
+- **3 – Zahler:** Pro Zahler gibt es eine Lastschrift mit der Summe aller Beiträge. Im Verwendungszweck stehen die Namen, z. B. „Mitgliedsbeitrag 2027: Max Mustermann, Tim Mustermann“. Ketten von Zahlern sind ausgeschlossen. Beim Ehepaar zahlt Partner A 110 €, Partner B ist mit A verknüpft und hat selbst 0 €.
+- **5 – Zentrale Fälligkeit:** Die Fälligkeit wird pro Verein eingestellt. Mit dem Erzeugen der SEPA-Datei gilt das Beitragsjahr als eingezogen, ein doppelter Einzug ist also nicht möglich. Danach wird automatisch auf Folgelastschrift umgestellt. Einen Export kann man stornieren, einen einzelnen Einzug zurücknehmen und einzelne Mitglieder nachträglich einziehen.
+
+### Mitbehobene Fehler
+- **Folgelastschrift:** `followup` wäre als ungültiger Wert in die SEPA-Datei geschrieben worden statt `RCUR`.
+- **Speichern eines Mitglieds** hat die Lastschriftart immer auf „Erstlastschrift“ zurückgesetzt. Jetzt passiert das nur noch bei neuer IBAN oder neuer Mandatsreferenz.
+
+### Aus der Code-Prüfung behoben
+Eine unabhängige Prüfung hat drei Fehler gefunden. Alle sind behoben und gegen die Test-Datenbank bestätigt:
+- **Sicherheitslücke, schon vorher vorhanden:** Ein Mitglied konnte auf das Bankkonto eines fremden Vereins verweisen, und dieses Konto landete dann als Gläubiger in der SEPA-Datei.
+- **Doppelter Einzug:** Nach dem Löschen eines Zahlers wären die Beiträge seiner Familienmitglieder ein zweites Mal eingezogen worden.
+- **Beitrag vor dem Eintritt:** Mitglieder konnten für ein Jahr belastet werden, bevor sie eingetreten sind.
+
+### Für das Frontend wichtig
+- `PUT /members/{id}` überschreibt alle Felder. Die neuen Felder `fee_group_id` und `fee_payer_member_id` müssen deshalb immer mitgesendet werden, sonst werden sie gelöscht.
+- Mit dem Erzeugen der SEPA-Datei gelten die Beiträge als eingezogen. Vor dem Download sollte das Frontend deshalb eine Bestätigung abfragen.
+
+### Bevor du es einsetzt
+- **Migration:** Die neue Migration `022_fee_groups_payer_collections.sql` läuft beim nächsten Serverstart automatisch.
+- **Zentrale Fälligkeit:** Solange keine eingestellt ist, gilt wie bisher die Fälligkeit am Mitglied. Mitglieder ohne eigene Fälligkeit werden dann nicht eingezogen.
+- **Bestehende Mitglieder:** Sie haben noch keine Beitragsgruppe und behalten ihren individuellen Betrag, bis man ihnen eine Gruppe zuordnet.
+- **sqlc:** `sqlc generate` scheitert weiterhin an Migration 016. Den Code für die geänderten Abfragen habe ich isoliert erzeugt und übernommen.
+- **Nicht angefasst:** Der fehlerhafte Beitragsimport mit der Zuordnung `"auto"` und die veralteten Tests in `auth` und `database`.
+
+Die Änderungen sind noch nicht committet.
+
+---
+
+

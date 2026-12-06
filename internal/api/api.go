@@ -50,6 +50,7 @@ func (s *Server) Routes() http.Handler {
 	mux.Handle("POST /api/v1/clubs/{club_id}/members/{member_id}/invite", s.AuthMiddleware(http.HandlerFunc(s.handleInviteMember)))
 	mux.Handle("POST /api/v1/members", s.AuthMiddleware(s.RequirePermission("members:write", s.handleCreateMember)))
 	mux.Handle("GET /api/v1/members", s.AuthMiddleware(s.RequirePermission("members:read", s.handleListMembers)))
+	mux.Handle("GET /api/v1/members/next-number", s.AuthMiddleware(s.RequirePermission("members:write", s.handleGetNextMemberNumber)))
 	mux.Handle("GET /api/v1/members/statistics", s.AuthMiddleware(s.RequirePermission("members:read", s.handleGetMemberStatistics)))
 	mux.Handle("GET /api/v1/members/birthdays", s.AuthMiddleware(s.RequirePermission("members:read", s.handleGetMemberBirthdays)))
 	mux.Handle("GET /api/v1/members/birthdays/pdf", s.AuthMiddleware(s.RequirePermission("members:read", s.handleGetMemberBirthdaysPDF)))
@@ -99,6 +100,19 @@ func (s *Server) Routes() http.Handler {
 	mux.Handle("GET /api/v1/finance/sepa-members", s.AuthMiddleware(s.RequirePermission("finance:read", s.handleGetSEPAMembers)))
 	mux.Handle("POST /api/v1/finance/sepa-xml", s.AuthMiddleware(s.RequirePermission("finance:write", s.handleGenerateSEPA)))
 	mux.Handle("POST /api/v1/clubs/{club_id}/finance/sepa-xml", s.AuthMiddleware(s.RequirePermission("finance:write", s.handleGenerateSEPA)))
+	mux.Handle("GET /api/v1/finance/sepa-exports", s.AuthMiddleware(s.RequirePermission("finance:read", s.handleListSepaExports)))
+	mux.Handle("DELETE /api/v1/finance/sepa-exports/{id}", s.AuthMiddleware(s.RequirePermission("finance:delete", s.handleDeleteSepaExport)))
+	mux.Handle("GET /api/v1/finance/fee-collections", s.AuthMiddleware(s.RequirePermission("finance:read", s.handleListFeeCollections)))
+	mux.Handle("DELETE /api/v1/finance/fee-collections/{id}", s.AuthMiddleware(s.RequirePermission("finance:delete", s.handleDeleteFeeCollection)))
+	mux.Handle("GET /api/v1/finance/fee-settings", s.AuthMiddleware(s.RequirePermission("finance:read", s.handleGetFeeSettings)))
+	mux.Handle("PUT /api/v1/finance/fee-settings", s.AuthMiddleware(s.RequirePermission("finance:write", s.handleUpdateFeeSettings)))
+	mux.Handle("DELETE /api/v1/finance/fee-settings", s.AuthMiddleware(s.RequirePermission("finance:write", s.handleDeleteFeeSettings)))
+
+	// Fee groups (backlog #4)
+	mux.Handle("GET /api/v1/fee-groups", s.AuthMiddleware(s.RequirePermission("members:read", s.handleListFeeGroups)))
+	mux.Handle("POST /api/v1/fee-groups", s.AuthMiddleware(s.RequirePermission("finance:write", s.handleCreateFeeGroup)))
+	mux.Handle("PUT /api/v1/fee-groups/{id}", s.AuthMiddleware(s.RequirePermission("finance:write", s.handleUpdateFeeGroup)))
+	mux.Handle("DELETE /api/v1/fee-groups/{id}", s.AuthMiddleware(s.RequirePermission("finance:delete", s.handleDeleteFeeGroup)))
 	mux.Handle("GET /api/v1/finance/receipts/{id}/pdf", s.AuthMiddleware(s.RequirePermission("finance:read", s.handleGenerateDonationReceipt)))
 
 	// Finance Statements
@@ -143,7 +157,7 @@ func (s *Server) Routes() http.Handler {
 	mux.Handle("PUT /api/v1/users/{id}", s.AuthMiddleware(http.HandlerFunc(s.handleUpdateUser)))
 	mux.Handle("POST /api/v1/users/{id}/reset-password", s.AuthMiddleware(http.HandlerFunc(s.handleAdminResetPassword)))
 
-	return mux
+	return JSONErrorMiddleware(mux)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

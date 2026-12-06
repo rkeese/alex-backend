@@ -11,7 +11,7 @@ import (
 
 func TestHandleHealth(t *testing.T) {
 	// We can pass nil for queries since handleHealth doesn't use it
-	server := NewServer(nil, nil)
+	server := NewServer(nil, nil, nil)
 
 	req, err := http.NewRequest("GET", "/health", nil)
 	assert.NoError(t, err)
@@ -26,7 +26,7 @@ func TestHandleHealth(t *testing.T) {
 }
 
 func TestRoutes(t *testing.T) {
-	server := NewServer(&database.Queries{}, nil)
+	server := NewServer(&database.Queries{}, nil, nil)
 	handler := server.Routes()
 	assert.NotNil(t, handler)
 }

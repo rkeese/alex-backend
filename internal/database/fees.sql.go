@@ -11,6 +11,42 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const createFeeCollection = `-- name: CreateFeeCollection :exec
+INSERT INTO fee_collections (
+  club_id, sepa_export_id, member_id, payer_member_id, payer_bank_account_id,
+  fee_year, amount, sequence_type, collection_date
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, $8, $9
+)
+`
+
+type CreateFeeCollectionParams struct {
+	ClubID             pgtype.UUID    `json:"club_id"`
+	SepaExportID       pgtype.UUID    `json:"sepa_export_id"`
+	MemberID           pgtype.UUID    `json:"member_id"`
+	PayerMemberID      pgtype.UUID    `json:"payer_member_id"`
+	PayerBankAccountID pgtype.UUID    `json:"payer_bank_account_id"`
+	FeeYear            int32          `json:"fee_year"`
+	Amount             pgtype.Numeric `json:"amount"`
+	SequenceType       string         `json:"sequence_type"`
+	CollectionDate     pgtype.Date    `json:"collection_date"`
+}
+
+func (q *Queries) CreateFeeCollection(ctx context.Context, arg CreateFeeCollectionParams) error {
+	_, err := q.db.Exec(ctx, createFeeCollection,
+		arg.ClubID,
+		arg.SepaExportID,
+		arg.MemberID,
+		arg.PayerMemberID,
+		arg.PayerBankAccountID,
+		arg.FeeYear,
+		arg.Amount,
+		arg.SequenceType,
+		arg.CollectionDate,
+	)
+	return err
+}
+
 const createMembershipFee = `-- name: CreateMembershipFee :one
 INSERT INTO membership_fees (
   member_id, fee_label, fee_type, assignment, amount, period,
@@ -81,103 +117,279 @@ func (q *Queries) CreateMembershipFee(ctx context.Context, arg CreateMembershipF
 	return i, err
 }
 
-const getDueMembershipFees = `-- name: GetDueMembershipFees :many
-SELECT DISTINCT ON (mf.member_id)
-  mf.id, mf.member_id, mf.fee_label, mf.fee_type, mf.assignment, mf.amount, mf.period, mf.maturity_date, mf.payment_method, mf.starts_at, mf.ends_at, mf.created_at, mf.updated_at, mf.creditor_account_id, 
-  m.first_name, 
-  m.last_name, 
-  mba.iban AS member_iban, 
-  mba.bic AS member_bic, 
-  mba.mandate_reference, 
-  mba.mandate_issued_at,
-  mba.next_direct_debit_type,
-  cba.name AS target_bank_name,
-  cba.iban::text AS target_iban,
-  cba.bic::text AS target_bic,
-  cba.creditor_id::text AS target_creditor_id,
-  cba.account_holder::text AS target_account_holder
-FROM membership_fees mf
-JOIN members m ON mf.member_id = m.id
-JOIN member_bank_accounts mba ON m.id = mba.member_id
-JOIN club_bank_accounts cba ON cba.id = COALESCE(mf.creditor_account_id, m.assigned_club_bank_id, (SELECT id FROM club_bank_accounts WHERE club_id = m.club_id AND is_default = TRUE LIMIT 1))
-WHERE m.club_id = $1
-  AND mf.payment_method = 'sepa'
-  AND mf.maturity_date <= $2
-  AND (mf.ends_at IS NULL OR mf.ends_at >= $2)
-  AND mba.sepa_mandate_available = TRUE
-ORDER BY mf.member_id, mf.maturity_date ASC, mba.created_at DESC
+const createSepaExport = `-- name: CreateSepaExport :one
+INSERT INTO sepa_exports (club_id, execution_date, fee_year, transaction_count, total_amount)
+VALUES ($1, $2, $3, $4, $5)
+RETURNING id, club_id, execution_date, fee_year, transaction_count, total_amount, created_at
 `
 
-type GetDueMembershipFeesParams struct {
-	ClubID       pgtype.UUID `json:"club_id"`
-	MaturityDate pgtype.Date `json:"maturity_date"`
+type CreateSepaExportParams struct {
+	ClubID           pgtype.UUID    `json:"club_id"`
+	ExecutionDate    pgtype.Date    `json:"execution_date"`
+	FeeYear          int32          `json:"fee_year"`
+	TransactionCount int32          `json:"transaction_count"`
+	TotalAmount      pgtype.Numeric `json:"total_amount"`
 }
 
-type GetDueMembershipFeesRow struct {
-	ID                  pgtype.UUID        `json:"id"`
-	MemberID            pgtype.UUID        `json:"member_id"`
-	FeeLabel            string             `json:"fee_label"`
-	FeeType             string             `json:"fee_type"`
-	Assignment          string             `json:"assignment"`
-	Amount              pgtype.Numeric     `json:"amount"`
-	Period              string             `json:"period"`
-	MaturityDate        pgtype.Date        `json:"maturity_date"`
-	PaymentMethod       string             `json:"payment_method"`
-	StartsAt            pgtype.Date        `json:"starts_at"`
-	EndsAt              pgtype.Date        `json:"ends_at"`
-	CreatedAt           pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt           pgtype.Timestamptz `json:"updated_at"`
-	CreditorAccountID   pgtype.UUID        `json:"creditor_account_id"`
-	FirstName           string             `json:"first_name"`
-	LastName            string             `json:"last_name"`
-	MemberIban          string             `json:"member_iban"`
-	MemberBic           pgtype.Text        `json:"member_bic"`
-	MandateReference    pgtype.Text        `json:"mandate_reference"`
-	MandateIssuedAt     pgtype.Date        `json:"mandate_issued_at"`
-	NextDirectDebitType string             `json:"next_direct_debit_type"`
-	TargetBankName      string             `json:"target_bank_name"`
-	TargetIban          string             `json:"target_iban"`
-	TargetBic           string             `json:"target_bic"`
-	TargetCreditorID    string             `json:"target_creditor_id"`
-	TargetAccountHolder string             `json:"target_account_holder"`
+func (q *Queries) CreateSepaExport(ctx context.Context, arg CreateSepaExportParams) (SepaExport, error) {
+	row := q.db.QueryRow(ctx, createSepaExport,
+		arg.ClubID,
+		arg.ExecutionDate,
+		arg.FeeYear,
+		arg.TransactionCount,
+		arg.TotalAmount,
+	)
+	var i SepaExport
+	err := row.Scan(
+		&i.ID,
+		&i.ClubID,
+		&i.ExecutionDate,
+		&i.FeeYear,
+		&i.TransactionCount,
+		&i.TotalAmount,
+		&i.CreatedAt,
+	)
+	return i, err
 }
 
-func (q *Queries) GetDueMembershipFees(ctx context.Context, arg GetDueMembershipFeesParams) ([]GetDueMembershipFeesRow, error) {
-	rows, err := q.db.Query(ctx, getDueMembershipFees, arg.ClubID, arg.MaturityDate)
+const deleteFeeCollection = `-- name: DeleteFeeCollection :exec
+DELETE FROM fee_collections
+WHERE id = $1 AND club_id = $2
+`
+
+type DeleteFeeCollectionParams struct {
+	ID     pgtype.UUID `json:"id"`
+	ClubID pgtype.UUID `json:"club_id"`
+}
+
+func (q *Queries) DeleteFeeCollection(ctx context.Context, arg DeleteFeeCollectionParams) error {
+	_, err := q.db.Exec(ctx, deleteFeeCollection, arg.ID, arg.ClubID)
+	return err
+}
+
+const deleteSepaExport = `-- name: DeleteSepaExport :exec
+DELETE FROM sepa_exports
+WHERE id = $1 AND club_id = $2
+`
+
+type DeleteSepaExportParams struct {
+	ID     pgtype.UUID `json:"id"`
+	ClubID pgtype.UUID `json:"club_id"`
+}
+
+func (q *Queries) DeleteSepaExport(ctx context.Context, arg DeleteSepaExportParams) error {
+	_, err := q.db.Exec(ctx, deleteSepaExport, arg.ID, arg.ClubID)
+	return err
+}
+
+const getFeeCollection = `-- name: GetFeeCollection :one
+SELECT id, club_id, sepa_export_id, member_id, payer_member_id, payer_bank_account_id, fee_year, amount, sequence_type, collection_date, created_at FROM fee_collections
+WHERE id = $1 AND club_id = $2
+`
+
+type GetFeeCollectionParams struct {
+	ID     pgtype.UUID `json:"id"`
+	ClubID pgtype.UUID `json:"club_id"`
+}
+
+func (q *Queries) GetFeeCollection(ctx context.Context, arg GetFeeCollectionParams) (FeeCollection, error) {
+	row := q.db.QueryRow(ctx, getFeeCollection, arg.ID, arg.ClubID)
+	var i FeeCollection
+	err := row.Scan(
+		&i.ID,
+		&i.ClubID,
+		&i.SepaExportID,
+		&i.MemberID,
+		&i.PayerMemberID,
+		&i.PayerBankAccountID,
+		&i.FeeYear,
+		&i.Amount,
+		&i.SequenceType,
+		&i.CollectionDate,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const getSepaExport = `-- name: GetSepaExport :one
+SELECT id, club_id, execution_date, fee_year, transaction_count, total_amount, created_at FROM sepa_exports
+WHERE id = $1 AND club_id = $2
+`
+
+type GetSepaExportParams struct {
+	ID     pgtype.UUID `json:"id"`
+	ClubID pgtype.UUID `json:"club_id"`
+}
+
+func (q *Queries) GetSepaExport(ctx context.Context, arg GetSepaExportParams) (SepaExport, error) {
+	row := q.db.QueryRow(ctx, getSepaExport, arg.ID, arg.ClubID)
+	var i SepaExport
+	err := row.Scan(
+		&i.ID,
+		&i.ClubID,
+		&i.ExecutionDate,
+		&i.FeeYear,
+		&i.TransactionCount,
+		&i.TotalAmount,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const listFeeCandidates = `-- name: ListFeeCandidates :many
+SELECT
+  m.id AS member_id,
+  m.first_name,
+  m.last_name,
+  m.fee_payer_member_id,
+  fg.amount AS group_amount,
+  COALESCE(fg.name, '') AS group_name,
+  f.amount AS fee_amount,
+  COALESCE(f.fee_label, '') AS fee_label,
+  f.maturity_date,
+  f.ends_at
+FROM members m
+LEFT JOIN fee_groups fg ON fg.id = m.fee_group_id
+LEFT JOIN (
+  SELECT DISTINCT ON (member_id) member_id, amount, fee_label, maturity_date, ends_at
+  FROM membership_fees
+  ORDER BY member_id, starts_at DESC
+) f ON f.member_id = m.id
+WHERE m.club_id = $1
+  AND m.honorary = FALSE
+  AND m.status NOT IN ('honorary', 'inactive')
+  AND (m.member_until IS NULL OR m.member_until >= $2::date)
+  -- No fee for years before the member joined
+  AND (m.joined_at IS NULL OR m.joined_at <= make_date($3::int, 12, 31))
+  AND m.archived_at IS NULL
+  AND NOT EXISTS (
+    SELECT 1 FROM fee_collections fc
+    WHERE fc.member_id = m.id AND fc.fee_year = $3::int
+  )
+ORDER BY m.last_name, m.first_name
+`
+
+type ListFeeCandidatesParams struct {
+	ClubID        pgtype.UUID `json:"club_id"`
+	ReferenceDate pgtype.Date `json:"reference_date"`
+	FeeYear       int32       `json:"fee_year"`
+}
+
+type ListFeeCandidatesRow struct {
+	MemberID         pgtype.UUID    `json:"member_id"`
+	FirstName        string         `json:"first_name"`
+	LastName         string         `json:"last_name"`
+	FeePayerMemberID pgtype.UUID    `json:"fee_payer_member_id"`
+	GroupAmount      pgtype.Numeric `json:"group_amount"`
+	GroupName        string         `json:"group_name"`
+	FeeAmount        pgtype.Numeric `json:"fee_amount"`
+	FeeLabel         string         `json:"fee_label"`
+	MaturityDate     pgtype.Date    `json:"maturity_date"`
+	EndsAt           pgtype.Date    `json:"ends_at"`
+}
+
+// Members whose fee for the given year has not been collected yet.
+// No collection from honorary members, inactive (resigned) members or members who left before the reference date.
+func (q *Queries) ListFeeCandidates(ctx context.Context, arg ListFeeCandidatesParams) ([]ListFeeCandidatesRow, error) {
+	rows, err := q.db.Query(ctx, listFeeCandidates, arg.ClubID, arg.ReferenceDate, arg.FeeYear)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []GetDueMembershipFeesRow
+	var items []ListFeeCandidatesRow
 	for rows.Next() {
-		var i GetDueMembershipFeesRow
+		var i ListFeeCandidatesRow
 		if err := rows.Scan(
-			&i.ID,
 			&i.MemberID,
-			&i.FeeLabel,
-			&i.FeeType,
-			&i.Assignment,
-			&i.Amount,
-			&i.Period,
-			&i.MaturityDate,
-			&i.PaymentMethod,
-			&i.StartsAt,
-			&i.EndsAt,
-			&i.CreatedAt,
-			&i.UpdatedAt,
-			&i.CreditorAccountID,
 			&i.FirstName,
 			&i.LastName,
-			&i.MemberIban,
-			&i.MemberBic,
-			&i.MandateReference,
-			&i.MandateIssuedAt,
-			&i.NextDirectDebitType,
-			&i.TargetBankName,
-			&i.TargetIban,
-			&i.TargetBic,
-			&i.TargetCreditorID,
-			&i.TargetAccountHolder,
+			&i.FeePayerMemberID,
+			&i.GroupAmount,
+			&i.GroupName,
+			&i.FeeAmount,
+			&i.FeeLabel,
+			&i.MaturityDate,
+			&i.EndsAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listFeeCollections = `-- name: ListFeeCollections :many
+SELECT
+  fc.id,
+  fc.sepa_export_id,
+  fc.member_id,
+  m.member_number,
+  m.first_name,
+  m.last_name,
+  fc.payer_member_id,
+  COALESCE(p.first_name, '') AS payer_first_name,
+  COALESCE(p.last_name, '') AS payer_last_name,
+  fc.fee_year,
+  fc.amount,
+  fc.sequence_type,
+  fc.collection_date,
+  fc.created_at
+FROM fee_collections fc
+JOIN members m ON m.id = fc.member_id
+LEFT JOIN members p ON p.id = fc.payer_member_id
+WHERE fc.club_id = $1 AND fc.fee_year = $2
+ORDER BY m.last_name, m.first_name
+`
+
+type ListFeeCollectionsParams struct {
+	ClubID  pgtype.UUID `json:"club_id"`
+	FeeYear int32       `json:"fee_year"`
+}
+
+type ListFeeCollectionsRow struct {
+	ID             pgtype.UUID        `json:"id"`
+	SepaExportID   pgtype.UUID        `json:"sepa_export_id"`
+	MemberID       pgtype.UUID        `json:"member_id"`
+	MemberNumber   string             `json:"member_number"`
+	FirstName      string             `json:"first_name"`
+	LastName       string             `json:"last_name"`
+	PayerMemberID  pgtype.UUID        `json:"payer_member_id"`
+	PayerFirstName string             `json:"payer_first_name"`
+	PayerLastName  string             `json:"payer_last_name"`
+	FeeYear        int32              `json:"fee_year"`
+	Amount         pgtype.Numeric     `json:"amount"`
+	SequenceType   string             `json:"sequence_type"`
+	CollectionDate pgtype.Date        `json:"collection_date"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) ListFeeCollections(ctx context.Context, arg ListFeeCollectionsParams) ([]ListFeeCollectionsRow, error) {
+	rows, err := q.db.Query(ctx, listFeeCollections, arg.ClubID, arg.FeeYear)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListFeeCollectionsRow
+	for rows.Next() {
+		var i ListFeeCollectionsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.SepaExportID,
+			&i.MemberID,
+			&i.MemberNumber,
+			&i.FirstName,
+			&i.LastName,
+			&i.PayerMemberID,
+			&i.PayerFirstName,
+			&i.PayerLastName,
+			&i.FeeYear,
+			&i.Amount,
+			&i.SequenceType,
+			&i.CollectionDate,
+			&i.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -228,4 +440,176 @@ func (q *Queries) ListMembershipFees(ctx context.Context, memberID pgtype.UUID) 
 		return nil, err
 	}
 	return items, nil
+}
+
+const listSepaExports = `-- name: ListSepaExports :many
+SELECT id, club_id, execution_date, fee_year, transaction_count, total_amount, created_at FROM sepa_exports
+WHERE club_id = $1
+ORDER BY created_at DESC
+`
+
+func (q *Queries) ListSepaExports(ctx context.Context, clubID pgtype.UUID) ([]SepaExport, error) {
+	rows, err := q.db.Query(ctx, listSepaExports, clubID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SepaExport
+	for rows.Next() {
+		var i SepaExport
+		if err := rows.Scan(
+			&i.ID,
+			&i.ClubID,
+			&i.ExecutionDate,
+			&i.FeeYear,
+			&i.TransactionCount,
+			&i.TotalAmount,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSepaPayerAccounts = `-- name: ListSepaPayerAccounts :many
+SELECT
+  m.id AS member_id,
+  m.first_name,
+  m.last_name,
+  b.id AS bank_account_id,
+  b.account_holder,
+  b.iban,
+  b.bic,
+  b.mandate_reference,
+  b.mandate_issued_at,
+  b.next_direct_debit_type,
+  COALESCE(f.payment_method, '') AS payment_method,
+  cba.name AS target_bank_name,
+  cba.iban::text AS target_iban,
+  COALESCE(cba.bic, '')::text AS target_bic,
+  cba.creditor_id::text AS target_creditor_id,
+  cba.account_holder::text AS target_account_holder
+FROM members m
+JOIN (
+  SELECT DISTINCT ON (member_id) id, member_id, account_holder, iban, bic, sepa_mandate_available, mandate_reference, mandate_type, mandate_issued_at, mandate_kind, next_direct_debit_type, last_used_at, mandate_valid_until, created_at, updated_at
+  FROM member_bank_accounts
+  WHERE sepa_mandate_available = TRUE
+  ORDER BY member_id, created_at DESC
+) b ON b.member_id = m.id
+LEFT JOIN (
+  SELECT DISTINCT ON (member_id) member_id, payment_method, creditor_account_id
+  FROM membership_fees
+  ORDER BY member_id, starts_at DESC
+) f ON f.member_id = m.id
+JOIN club_bank_accounts cba ON cba.club_id = m.club_id
+  AND cba.id = COALESCE(f.creditor_account_id, m.assigned_club_bank_id, (SELECT id FROM club_bank_accounts WHERE club_id = m.club_id AND is_default = TRUE LIMIT 1))
+WHERE m.club_id = $1
+`
+
+type ListSepaPayerAccountsRow struct {
+	MemberID            pgtype.UUID `json:"member_id"`
+	FirstName           string      `json:"first_name"`
+	LastName            string      `json:"last_name"`
+	BankAccountID       pgtype.UUID `json:"bank_account_id"`
+	AccountHolder       string      `json:"account_holder"`
+	Iban                string      `json:"iban"`
+	Bic                 pgtype.Text `json:"bic"`
+	MandateReference    pgtype.Text `json:"mandate_reference"`
+	MandateIssuedAt     pgtype.Date `json:"mandate_issued_at"`
+	NextDirectDebitType string      `json:"next_direct_debit_type"`
+	PaymentMethod       string      `json:"payment_method"`
+	TargetBankName      string      `json:"target_bank_name"`
+	TargetIban          string      `json:"target_iban"`
+	TargetBic           string      `json:"target_bic"`
+	TargetCreditorID    string      `json:"target_creditor_id"`
+	TargetAccountHolder string      `json:"target_account_holder"`
+}
+
+// Latest bank account with SEPA mandate per member, the member's payment method and the target club account.
+func (q *Queries) ListSepaPayerAccounts(ctx context.Context, clubID pgtype.UUID) ([]ListSepaPayerAccountsRow, error) {
+	rows, err := q.db.Query(ctx, listSepaPayerAccounts, clubID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSepaPayerAccountsRow
+	for rows.Next() {
+		var i ListSepaPayerAccountsRow
+		if err := rows.Scan(
+			&i.MemberID,
+			&i.FirstName,
+			&i.LastName,
+			&i.BankAccountID,
+			&i.AccountHolder,
+			&i.Iban,
+			&i.Bic,
+			&i.MandateReference,
+			&i.MandateIssuedAt,
+			&i.NextDirectDebitType,
+			&i.PaymentMethod,
+			&i.TargetBankName,
+			&i.TargetIban,
+			&i.TargetBic,
+			&i.TargetCreditorID,
+			&i.TargetAccountHolder,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const markBankAccountCollected = `-- name: MarkBankAccountCollected :exec
+UPDATE member_bank_accounts
+SET
+  next_direct_debit_type = CASE WHEN next_direct_debit_type = 'first' THEN 'followup' ELSE next_direct_debit_type END,
+  last_used_at = $2,
+  updated_at = NOW()
+WHERE id = $1
+`
+
+type MarkBankAccountCollectedParams struct {
+	ID         pgtype.UUID `json:"id"`
+	LastUsedAt pgtype.Date `json:"last_used_at"`
+}
+
+// After the first collection the mandate switches from "first" to "followup".
+func (q *Queries) MarkBankAccountCollected(ctx context.Context, arg MarkBankAccountCollectedParams) error {
+	_, err := q.db.Exec(ctx, markBankAccountCollected, arg.ID, arg.LastUsedAt)
+	return err
+}
+
+const resetBankAccountToFirst = `-- name: ResetBankAccountToFirst :exec
+UPDATE member_bank_accounts
+SET next_direct_debit_type = 'first', updated_at = NOW()
+WHERE id = $1
+`
+
+func (q *Queries) ResetBankAccountToFirst(ctx context.Context, id pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, resetBankAccountToFirst, id)
+	return err
+}
+
+const resetBankAccountsOfExport = `-- name: ResetBankAccountsOfExport :exec
+UPDATE member_bank_accounts
+SET next_direct_debit_type = 'first', updated_at = NOW()
+WHERE id IN (
+  SELECT payer_bank_account_id FROM fee_collections
+  WHERE sepa_export_id = $1 AND sequence_type = 'first' AND payer_bank_account_id IS NOT NULL
+)
+`
+
+// Undo the first -> followup switch for accounts that were debited with "first" in this export.
+func (q *Queries) ResetBankAccountsOfExport(ctx context.Context, sepaExportID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, resetBankAccountsOfExport, sepaExportID)
+	return err
 }

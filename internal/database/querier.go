@@ -12,6 +12,8 @@ import (
 
 type Querier interface {
 	AddUserRole(ctx context.Context, arg AddUserRoleParams) error
+	CountFeeDependants(ctx context.Context, feePayerMemberID pgtype.UUID) (int64, error)
+	CountFeeGroupMembers(ctx context.Context, feeGroupID pgtype.UUID) (int64, error)
 	CreateBankBookingImport(ctx context.Context, arg CreateBankBookingImportParams) (BankBookingsImport, error)
 	CreateBoardMember(ctx context.Context, arg CreateBoardMemberParams) (BoardMember, error)
 	CreateBooking(ctx context.Context, arg CreateBookingParams) (Booking, error)
@@ -29,25 +31,32 @@ type Querier interface {
 	CreateDocumentCategory(ctx context.Context, arg CreateDocumentCategoryParams) (DocumentCategory, error)
 	CreateEvent(ctx context.Context, arg CreateEventParams) (Event, error)
 	CreateFeeAccountMapping(ctx context.Context, arg CreateFeeAccountMappingParams) (FeeAccountMapping, error)
+	CreateFeeCollection(ctx context.Context, arg CreateFeeCollectionParams) error
+	CreateFeeGroup(ctx context.Context, arg CreateFeeGroupParams) (FeeGroup, error)
 	CreateFinanceStatement(ctx context.Context, arg CreateFinanceStatementParams) (FinanceStatement, error)
 	CreateMember(ctx context.Context, arg CreateMemberParams) (Member, error)
 	CreateMemberBankAccount(ctx context.Context, arg CreateMemberBankAccountParams) (MemberBankAccount, error)
 	CreateMembershipFee(ctx context.Context, arg CreateMembershipFeeParams) (MembershipFee, error)
 	CreateReceipt(ctx context.Context, arg CreateReceiptParams) (Receipt, error)
+	CreateSepaExport(ctx context.Context, arg CreateSepaExportParams) (SepaExport, error)
 	CreateUser(ctx context.Context, arg CreateUserParams) (User, error)
 	DebugListAllBookings(ctx context.Context, clubID pgtype.UUID) ([]DebugListAllBookingsRow, error)
 	DeleteBankBookingImport(ctx context.Context, arg DeleteBankBookingImportParams) error
 	DeleteBoardMember(ctx context.Context, id pgtype.UUID) error
 	DeleteClub(ctx context.Context, id pgtype.UUID) error
 	DeleteClubBankAccount(ctx context.Context, arg DeleteClubBankAccountParams) error
+	DeleteClubFeeSettings(ctx context.Context, clubID pgtype.UUID) error
 	DeleteDepartment(ctx context.Context, arg DeleteDepartmentParams) error
 	DeleteDocument(ctx context.Context, arg DeleteDocumentParams) error
 	DeleteDocumentCategory(ctx context.Context, arg DeleteDocumentCategoryParams) error
 	DeleteEvent(ctx context.Context, arg DeleteEventParams) error
 	DeleteFeeAccountMapping(ctx context.Context, arg DeleteFeeAccountMappingParams) error
+	DeleteFeeCollection(ctx context.Context, arg DeleteFeeCollectionParams) error
+	DeleteFeeGroup(ctx context.Context, arg DeleteFeeGroupParams) error
 	DeleteFinanceStatement(ctx context.Context, arg DeleteFinanceStatementParams) error
 	DeleteMember(ctx context.Context, arg DeleteMemberParams) error
 	DeleteReceipt(ctx context.Context, arg DeleteReceiptParams) error
+	DeleteSepaExport(ctx context.Context, arg DeleteSepaExportParams) error
 	GetBoardMember(ctx context.Context, id pgtype.UUID) (BoardMember, error)
 	GetBoardMembers(ctx context.Context, clubID pgtype.UUID) ([]GetBoardMembersRow, error)
 	// Calculates balance: sum(bookings before_date)
@@ -55,12 +64,14 @@ type Querier interface {
 	GetBookingSumInRange(ctx context.Context, arg GetBookingSumInRangeParams) (pgtype.Numeric, error)
 	GetClubBankAccountByID(ctx context.Context, arg GetClubBankAccountByIDParams) (ClubBankAccount, error)
 	GetClubByID(ctx context.Context, id pgtype.UUID) (Club, error)
+	GetClubFeeSettings(ctx context.Context, clubID pgtype.UUID) (ClubFeeSetting, error)
 	GetDefaultClubBankAccount(ctx context.Context, clubID pgtype.UUID) (ClubBankAccount, error)
 	GetDepartmentByID(ctx context.Context, arg GetDepartmentByIDParams) (Department, error)
 	GetDocument(ctx context.Context, arg GetDocumentParams) (Document, error)
 	GetDocumentCategory(ctx context.Context, arg GetDocumentCategoryParams) (DocumentCategory, error)
-	GetDueMembershipFees(ctx context.Context, arg GetDueMembershipFeesParams) ([]GetDueMembershipFeesRow, error)
 	GetFeeAccountMapping(ctx context.Context, arg GetFeeAccountMappingParams) (FeeAccountMapping, error)
+	GetFeeCollection(ctx context.Context, arg GetFeeCollectionParams) (FeeCollection, error)
+	GetFeeGroup(ctx context.Context, arg GetFeeGroupParams) (FeeGroup, error)
 	GetFinanceStatement(ctx context.Context, arg GetFinanceStatementParams) (FinanceStatement, error)
 	GetFinanceStatementByYear(ctx context.Context, arg GetFinanceStatementByYearParams) (FinanceStatement, error)
 	GetFirstClub(ctx context.Context) (Club, error)
@@ -73,6 +84,7 @@ type Querier interface {
 	GetReceipt(ctx context.Context, arg GetReceiptParams) (Receipt, error)
 	GetReceiptWithDonor(ctx context.Context, arg GetReceiptWithDonorParams) (GetReceiptWithDonorRow, error)
 	GetRoleByName(ctx context.Context, name string) (Role, error)
+	GetSepaExport(ctx context.Context, arg GetSepaExportParams) (SepaExport, error)
 	GetUserByEmail(ctx context.Context, email string) (User, error)
 	GetUserByID(ctx context.Context, id pgtype.UUID) (User, error)
 	GetUserRoles(ctx context.Context, userID pgtype.UUID) ([]GetUserRolesRow, error)
@@ -91,16 +103,34 @@ type Querier interface {
 	ListEvents(ctx context.Context, clubID pgtype.UUID) ([]Event, error)
 	ListEventsByDateRange(ctx context.Context, arg ListEventsByDateRangeParams) ([]Event, error)
 	ListFeeAccountMappings(ctx context.Context, clubID pgtype.UUID) ([]ListFeeAccountMappingsRow, error)
+	// Members whose fee for the given year has not been collected yet.
+	// No collection from honorary members, inactive (resigned) members or members who left before the reference date.
+	ListFeeCandidates(ctx context.Context, arg ListFeeCandidatesParams) ([]ListFeeCandidatesRow, error)
+	ListFeeCollections(ctx context.Context, arg ListFeeCollectionsParams) ([]ListFeeCollectionsRow, error)
+	ListFeeDependants(ctx context.Context, arg ListFeeDependantsParams) ([]ListFeeDependantsRow, error)
+	ListFeeGroups(ctx context.Context, clubID pgtype.UUID) ([]FeeGroup, error)
 	ListFinanceStatements(ctx context.Context, clubID pgtype.UUID) ([]ListFinanceStatementsRow, error)
 	ListMemberDetails(ctx context.Context, clubID pgtype.UUID) ([]ListMemberDetailsRow, error)
+	ListMemberNumbers(ctx context.Context, clubID pgtype.UUID) ([]string, error)
 	ListMembers(ctx context.Context, clubID pgtype.UUID) ([]Member, error)
 	ListMembershipFees(ctx context.Context, memberID pgtype.UUID) ([]MembershipFee, error)
 	ListReceipts(ctx context.Context, clubID pgtype.UUID) ([]Receipt, error)
 	ListRoles(ctx context.Context) ([]Role, error)
+	ListSepaExports(ctx context.Context, clubID pgtype.UUID) ([]SepaExport, error)
+	// Latest bank account with SEPA mandate per member, the member's payment method and the target club account.
+	ListSepaPayerAccounts(ctx context.Context, clubID pgtype.UUID) ([]ListSepaPayerAccountsRow, error)
 	ListUnbookedReceiptsInRange(ctx context.Context, arg ListUnbookedReceiptsInRangeParams) ([]Receipt, error)
 	ListUsers(ctx context.Context) ([]ListUsersRow, error)
+	// After the first collection the mandate switches from "first" to "followup".
+	MarkBankAccountCollected(ctx context.Context, arg MarkBankAccountCollectedParams) error
 	RemoveUserRole(ctx context.Context, arg RemoveUserRoleParams) error
+	ResetBankAccountToFirst(ctx context.Context, id pgtype.UUID) error
+	// Undo the first -> followup switch for accounts that were debited with "first" in this export.
+	ResetBankAccountsOfExport(ctx context.Context, sepaExportID pgtype.UUID) error
 	ResetFailedLoginAttempts(ctx context.Context, id pgtype.UUID) error
+	// Every term must occur (case-insensitive, substring) in at least one of the searchable fields.
+	SearchMembers(ctx context.Context, arg SearchMembersParams) ([]Member, error)
+	SeedDefaultFeeGroups(ctx context.Context, clubID pgtype.UUID) error
 	SetReceiptBooked(ctx context.Context, arg SetReceiptBookedParams) error
 	UpdateBankBookingImport(ctx context.Context, arg UpdateBankBookingImportParams) (BankBookingsImport, error)
 	UpdateBoardMember(ctx context.Context, arg UpdateBoardMemberParams) (BoardMember, error)
@@ -112,11 +142,14 @@ type Querier interface {
 	UpdateDocumentCategory(ctx context.Context, arg UpdateDocumentCategoryParams) (DocumentCategory, error)
 	UpdateEvent(ctx context.Context, arg UpdateEventParams) (Event, error)
 	UpdateFeeAccountMapping(ctx context.Context, arg UpdateFeeAccountMappingParams) (FeeAccountMapping, error)
+	UpdateFeeGroup(ctx context.Context, arg UpdateFeeGroupParams) (FeeGroup, error)
 	UpdateMember(ctx context.Context, arg UpdateMemberParams) (Member, error)
+	// The direct debit sequence (first/followup) and last usage are only reset when the IBAN or mandate changes.
 	UpdateMemberBankAccount(ctx context.Context, arg UpdateMemberBankAccountParams) (MemberBankAccount, error)
 	UpdateMemberUser(ctx context.Context, arg UpdateMemberUserParams) error
 	UpdateReceipt(ctx context.Context, arg UpdateReceiptParams) (Receipt, error)
 	UpdateUser(ctx context.Context, arg UpdateUserParams) error
+	UpsertClubFeeSettings(ctx context.Context, arg UpsertClubFeeSettingsParams) (ClubFeeSetting, error)
 }
 
 var _ Querier = (*Queries)(nil)

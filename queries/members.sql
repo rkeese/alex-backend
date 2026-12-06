@@ -4,10 +4,10 @@ INSERT INTO members (
   street_house_number, postal_code, city, honorary, status,
   salutation, letter_salutation, phone1, phone1_note, phone2, phone2_note,
   mobile, mobile_note, email, email_note, nation, joined_at, member_until,
-  note, marital_status, title, assigned_club_bank_id
+  note, marital_status, title, assigned_club_bank_id, fee_group_id, fee_payer_member_id
 ) VALUES (
   $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
-  $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28
+  $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30
 )
 RETURNING *;
 
@@ -26,7 +26,10 @@ WHERE user_id = $1 LIMIT 1;
 
 -- name: GetMemberDetails :one
 SELECT 
-    m.id, m.club_id, m.member_number, m.first_name, m.last_name, m.birth_date, m.gender, m.street_house_number, m.postal_code, m.city, m.honorary, m.status, m.salutation, m.letter_salutation, m.phone1, m.phone1_note, m.phone2, m.phone2_note, m.mobile, m.mobile_note, m.email, m.email_note, m.nation, m.joined_at, m.member_until, m.note, m.marital_status, m.title, m.created_at, m.updated_at, m.archived_at, m.user_id, m.assigned_club_bank_id,
+    m.id, m.club_id, m.member_number, m.first_name, m.last_name, m.birth_date, m.gender, m.street_house_number, m.postal_code, m.city, m.honorary, m.status, m.salutation, m.letter_salutation, m.phone1, m.phone1_note, m.phone2, m.phone2_note, m.mobile, m.mobile_note, m.email, m.email_note, m.nation, m.joined_at, m.member_until, m.note, m.marital_status, m.title, m.created_at, m.updated_at, m.archived_at, m.user_id, m.assigned_club_bank_id, m.fee_group_id, m.fee_payer_member_id,
+    COALESCE(fg.name, '') AS fee_group_name,
+    fg.amount AS fee_group_amount,
+    COALESCE(p.first_name || ' ' || p.last_name, '')::text AS fee_payer_name,
     COALESCE(b.iban, '') AS iban,
     COALESCE(b.account_holder, '') AS account_holder,
     COALESCE(b.sepa_mandate_available, false) AS sepa_mandate_granted,
@@ -51,11 +54,16 @@ LEFT JOIN (
     FROM membership_fees
     ORDER BY member_id, starts_at DESC
 ) f ON m.id = f.member_id
+LEFT JOIN fee_groups fg ON fg.id = m.fee_group_id
+LEFT JOIN members p ON p.id = m.fee_payer_member_id
 WHERE m.id = $1 AND m.club_id = $2;
 
 -- name: ListMemberDetails :many
 SELECT 
-    m.id, m.club_id, m.member_number, m.first_name, m.last_name, m.birth_date, m.gender, m.street_house_number, m.postal_code, m.city, m.honorary, m.status, m.salutation, m.letter_salutation, m.phone1, m.phone1_note, m.phone2, m.phone2_note, m.mobile, m.mobile_note, m.email, m.email_note, m.nation, m.joined_at, m.member_until, m.note, m.marital_status, m.title, m.created_at, m.updated_at, m.archived_at, m.user_id, m.assigned_club_bank_id,
+    m.id, m.club_id, m.member_number, m.first_name, m.last_name, m.birth_date, m.gender, m.street_house_number, m.postal_code, m.city, m.honorary, m.status, m.salutation, m.letter_salutation, m.phone1, m.phone1_note, m.phone2, m.phone2_note, m.mobile, m.mobile_note, m.email, m.email_note, m.nation, m.joined_at, m.member_until, m.note, m.marital_status, m.title, m.created_at, m.updated_at, m.archived_at, m.user_id, m.assigned_club_bank_id, m.fee_group_id, m.fee_payer_member_id,
+    COALESCE(fg.name, '') AS fee_group_name,
+    fg.amount AS fee_group_amount,
+    COALESCE(p.first_name || ' ' || p.last_name, '')::text AS fee_payer_name,
     COALESCE(b.iban, '') AS iban,
     COALESCE(b.account_holder, '') AS account_holder,
     COALESCE(b.sepa_mandate_available, false) AS sepa_mandate_granted,
@@ -80,6 +88,8 @@ LEFT JOIN (
     FROM membership_fees
     ORDER BY member_id, starts_at DESC
 ) f ON m.id = f.member_id
+LEFT JOIN fee_groups fg ON fg.id = m.fee_group_id
+LEFT JOIN members p ON p.id = m.fee_payer_member_id
 WHERE m.club_id = $1
 ORDER BY m.last_name, m.first_name;
 
@@ -87,6 +97,29 @@ ORDER BY m.last_name, m.first_name;
 SELECT * FROM members
 WHERE club_id = $1
 ORDER BY last_name, first_name;
+
+-- name: SearchMembers :many
+-- Every term must occur (case-insensitive, substring) in at least one of the searchable fields.
+SELECT * FROM members
+WHERE club_id = sqlc.arg('club_id')
+  AND NOT EXISTS (
+    SELECT 1 FROM unnest(sqlc.arg('terms')::text[]) AS term
+    WHERE concat_ws(' ', member_number, first_name, last_name, street_house_number, postal_code, city, email, phone1, phone2, mobile) NOT ILIKE '%' || term || '%'
+  )
+ORDER BY last_name, first_name;
+
+-- name: ListMemberNumbers :many
+SELECT member_number FROM members
+WHERE club_id = $1;
+
+-- name: ListFeeDependants :many
+SELECT id, member_number, first_name, last_name FROM members
+WHERE fee_payer_member_id = $1 AND club_id = $2
+ORDER BY last_name, first_name;
+
+-- name: CountFeeDependants :one
+SELECT COUNT(*) FROM members
+WHERE fee_payer_member_id = $1;
 
 -- name: UpdateMember :one
 UPDATE members
@@ -118,6 +151,8 @@ SET
   marital_status = $27,
   title = $28,
   assigned_club_bank_id = $29,
+  fee_group_id = $30,
+  fee_payer_member_id = $31,
   updated_at = NOW()
 WHERE id = $1 AND club_id = $2
 RETURNING *;
@@ -152,6 +187,7 @@ GROUP BY birth_year
 ORDER BY birth_year DESC;
 
 -- name: UpdateMemberBankAccount :one
+-- The direct debit sequence (first/followup) and last usage are only reset when the IBAN or mandate changes.
 UPDATE member_bank_accounts
 SET
   account_holder = $3,
@@ -162,9 +198,13 @@ SET
   mandate_type = $8,
   mandate_issued_at = $9,
   mandate_kind = $10,
-  next_direct_debit_type = $11,
-  last_used_at = $12,
-  mandate_valid_until = $13,
+  next_direct_debit_type = CASE
+    WHEN iban = $4 AND mandate_reference IS NOT DISTINCT FROM $7 THEN next_direct_debit_type
+    ELSE 'first' END,
+  last_used_at = CASE
+    WHEN iban = $4 AND mandate_reference IS NOT DISTINCT FROM $7 THEN last_used_at
+    ELSE NULL END,
+  mandate_valid_until = $11,
   updated_at = NOW()
 WHERE id = $1 AND member_id = $2
 RETURNING *;

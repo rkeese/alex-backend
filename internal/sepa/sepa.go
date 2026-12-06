@@ -225,9 +225,9 @@ func GenerateSEPA(config Config, groups []PaymentGroup) ([]byte, error) {
 					},
 				},
 				DbtrAgt:  Agent{FinInstnId: bankID},
-				Dbtr:     PartyId{Nm: sanitizeString(tx.DebtorName)},
+				Dbtr:     PartyId{Nm: truncateRunes(sanitizeString(tx.DebtorName), 70)},
 				DbtrAcct: Account{Id: AccountId{IBAN: tx.DebtorIBAN}},
-				RmtInf:   RemittanceInformation{Ustrd: sanitizeString(tx.RemittanceInfo)},
+				RmtInf:   RemittanceInformation{Ustrd: truncateRunes(sanitizeString(tx.RemittanceInfo), 140)},
 			}
 		}
 
@@ -281,15 +281,24 @@ func mapSequenceType(seqType string) string {
 	switch seqType {
 	case "first":
 		return "FRST"
-	case "recurring":
+	case "recurring", "followup":
 		return "RCUR"
-	case "final":
+	case "final", "last":
 		return "FNAL"
 	case "one-off":
 		return "OOFF"
 	default:
 		return seqType
 	}
+}
+
+// truncateRunes limits s to max characters (SEPA field lengths are counted in characters).
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return strings.TrimSpace(string(r[:max]))
 }
 
 func sanitizeEndToEndID(id string) string {
