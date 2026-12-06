@@ -1,0 +1,21 @@
+Backlog-Liste für Alex-Club
+---------------------------
+- Als Anwender möchte ich die Möglichkeit haben Mitglieder in der Mitgliederliste zu suchen.
+- Als Anwender möchte ich, das beim Anlegen von neuen Mitgliedern die Mitgliedsnummer automatisch vergeben wird.
+  Beim Format soll sich die Anwendung  an den bereits vergebenen orientieren.
+- Als Anwender möchte ich die Möglichkeit haben, die Beitragsinformationen mit einem anderen Mitglied zu verlinken.
+  Aktuell muss ich die Beitrags- und Zahlungsinformationen für jedes Mitglied eingeben.
+  Bei  verheirateten Paaren und Familien gibt es in der Regel eine Person, die die Zahlungen von den anderen Familienmitgliedern übernimmt.
+  Für diese Fälle möchte ich die Möglichkeit in diesen Bereichen eine Referenz auszuwählen.
+- Als Anwender möchte ich die Möglichkeit haben die Beiträge zentral einzustellen und einer Beitragsgruppe zuzuordnen, so dass ich bei jedem Mitglied die Möglichkeit habe, dieses einer Beitragsgruppe zuzuordnen.
+  Aktuell haben wir folgende Beitragsgruppen:
+  + 20€ für Schüler und Jugendliche von 12 bis 16 Jahre
+  + 30€ Junioren, Azubis und Studenten von 17 bis 25 Jahre
+  + 65€ für Erwachsene
+  + 110€ für Ehepaare
+- Als Anwender möchte ich die Fälligkeit von Beitragszahlungen auch zentral einstellen können, so dass ich nicht bei jedem Mitglied bei Einzug des Mitgliedsbeitrag das Fälligkeitsdatum einstellen muss.
+  Ich möchte aber trotzdem noch die Möglichkeit haben einzelne Beiträge zu einem Fälligkeitsdatum einziehen zu können.
+  Wenn sich z.B. die Kontonummer eines Mitglieds geändert hat und ich den Beitrag noch nachträglich einziehen muss.
+- Als Anwender möchte ich, dass von ausgetretenen und Ehrenmitgliedern keine Beiträge eingezogen werden.
+- Als Anwender möchte ich klar verständliche Fehlermeldungen angezeigt bekommen und nicht solche wie die Folgende:
+  "Fehler beim Speichern: Failed to create member: ERROR: new row for relation "members" violates check constraint "members_marital_status_check" (SQLSTATE 23514) (500)"
